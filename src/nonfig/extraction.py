@@ -374,10 +374,23 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
 
 
 @functools.lru_cache(maxsize=128)
-def _get_config_class_for_type(cls: type) -> type[MakeableModel[Any]] | None:
+def _get_config_class_for_type(cls: Any) -> type[MakeableModel[Any]] | None:
   """Cached helper for types."""
+  # Handle Union types recursively (return the first member that has a Config)
+  origin = get_origin(cls)
+  from types import UnionType
+  from typing import Union
+
+  if origin is Union or isinstance(cls, UnionType):
+    for arg in get_args(cls):
+      config_cls = _get_config_class(arg)
+      if config_cls:
+        return config_cls
+    return None
+
   # Case 1: value is already a Config class (MakeableModel subclass)
-  if issubclass(cls, MakeableModel):
+  # Check if it's a type first to avoid issubclass(instance) errors
+  if isinstance(cls, type) and issubclass(cls, MakeableModel):
     return cls
 
   # Case 3: value has a .Config attribute (configurable class or function)
@@ -396,11 +409,13 @@ def _get_config_class(value: Any) -> type[MakeableModel[Any]] | None:
   # Optimization: early return for common primitive types
   if value is None:
     return None
-  if isinstance(value, type) and value in {int, float, str, bool}:
-    return None
 
-  # Types (cached)
-  if isinstance(value, type):
+  # Handle UnionType and other type-like objects
+  from types import UnionType
+
+  if isinstance(value, type | UnionType):
+    if value in {int, float, str, bool}:
+      return None
     return _get_config_class_for_type(value)
 
   # Instances of MakeableModel
