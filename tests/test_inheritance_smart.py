@@ -101,8 +101,53 @@ def test_nested_propagation() -> None:
   assert "p2" in fields
   assert "p3" in fields
 
+
+def test_deep_hierarchy_auto_propagation() -> None:
+  """Test that **kwargs automatically pulls in parameters from multiple levels deep."""
+
+  @configurable
+  class Level1:
+    def __init__(self, p1: int = 1) -> None:
+      self.p1 = p1
+
+  class Level2(Level1):
+    def __init__(self, p2: int = 2, **kwargs) -> None:
+      super().__init__(**kwargs)
+      self.p2 = p2
+
+  class Level3(Level2):
+    def __init__(self, p3: int = 3, **kwargs) -> None:
+      super().__init__(**kwargs)
+      self.p3 = p3
+
+  # Level3 should automatically have p1, p2, p3 in its Config via dynamic MRO walk
+  fields = Level3.Config.model_fields
+  assert "p1" in fields
+  assert "p2" in fields
+  assert "p3" in fields
+
   config = Level3.Config(p1=10, p2=20, p3=30)
   obj = config.make()
   assert obj.p1 == 10
   assert obj.p2 == 20
   assert obj.p3 == 30
+
+
+def test_inheritance_order_precedence() -> None:
+  """Test that subclass parameters override parent parameters in the MRO."""
+
+  @configurable
+  class Base:
+    def __init__(self, x: int = 1) -> None:
+      self.x = x
+
+  class Sub(Base):
+    def __init__(self, x: int = 50, **kwargs) -> None:
+      super().__init__(x=x, **kwargs)
+
+  # Should use Sub's default (50), not Base's (1)
+  assert Sub.Config.model_fields["x"].default == 50
+
+  config = Sub.Config()
+  obj = config.make()
+  assert obj.x == 50

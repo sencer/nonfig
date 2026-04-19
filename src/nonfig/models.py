@@ -219,10 +219,15 @@ def is_nested_type(value: Any) -> bool:
       v_type = cast("Any", value)
       if issubclass(v_type, MakeableModel):
         return True
+      # Check if it has a Config attribute that is a MakeableModel
+      config_cls = getattr(v_type, "Config", None)
+      if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
+        return True
+      # Check if it IS a generated Config class that inherits from some MakeableModel
+      if issubclass(v_type, MakeableModel):
+        return True
     except TypeError:
       pass
-    if hasattr(value, "Config"):
-      return True
 
   # Handle sequences/mappings
   if isinstance(value, list | tuple | set | frozenset):
@@ -426,4 +431,16 @@ def is_makeable_model(type_ann: Any) -> bool:
     args = get_args(type_ann)
     return any(is_makeable_model(arg) for arg in args)
 
-  return False
+  # Check if type_ann is a generated Config class
+  t_ann = cast("Any", type_ann)
+  if hasattr(t_ann, "__name__") and t_ann.__name__.endswith("Config"):
+    # This is a heuristic, but often reliable in nonfig.
+    # Check if it has 'make' method (or is subclass of MakeableModel)
+    return hasattr(t_ann, "make")
+
+  # Polymorphic Config check: check if it has a 'Config' attribute
+  # that is a MakeableModel, or if it is a subclass of one.
+  # This enables Container(comp: BaseSomething) to accept SubComponentConfig
+  # because SubComponentConfig is a Config model.
+  config_cls = getattr(t_ann, "Config", None)
+  return isinstance(config_cls, type) and issubclass(config_cls, MakeableModel)

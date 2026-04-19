@@ -409,21 +409,28 @@ def _create_class_config[T](
   # Check for __config_validate__ hook and create validator if present
   validators: dict[str, Any] = {}
   validate_hook = getattr(cls, "__config_validate__", None)
-  if validate_hook is not None:
+  if validate_hook is not None and callable(validate_hook):
     from pydantic import model_validator
 
     @model_validator(mode="after")
     def _config_validate(self: MakeableModel[T]) -> MakeableModel[T]:
-      return validate_hook(self)
+      return cast("MakeableModel[T]", validate_hook(self))
 
     validators["_config_validate"] = _config_validate
 
-  # Create the model dynamically - pyright can't infer the type here
+  # Create the model dynamically. Pydantic merges fields from __base__
+  # If config_base is MakeableModel, no fields are merged.
+  # If it is a real Config class, fields ARE merged.
+  # We want to inherit configuration (like model_config) but NOT necessarily the fields
+  # unless requested via **kwargs propagation.
+  # For now, let's revert to MakeableModel as the base to stop pollution
+  # and handle validator inheritance separately.
+
   config_cls = cast(
     "type[MakeableModel[T]]",
     create_model(
       f"{cls.__name__}Config",
-      __base__=MakeableModel[cls],
+      __base__=MakeableModel,
       __validators__=validators,
       **params,
     ),

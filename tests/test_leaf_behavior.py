@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated, get_args
+from typing import Annotated, get_args, get_origin
 
 import pytest
 
@@ -19,7 +19,8 @@ def test_leaf_prevents_transformation() -> None:
   """Test that Leaf marker prevents T -> T | T.Config transformation."""
   # Without Leaf
   t1 = transform_type_for_nesting(Internal)
-  assert t1 == Internal | Internal.Config
+  # Unpack Annotated to check underlying type
+  assert get_args(t1)[0] == Internal | Internal.Config
 
   # With Leaf marker in Hyper
   t2 = transform_type_for_nesting(Annotated[Internal, Leaf])
@@ -96,12 +97,17 @@ def test_leaf_in_containers() -> None:
 
   # Union with Leaf[Internal]
   t2 = transform_type_for_nesting(Internal | int | Leaf[Internal])
-  # The first Internal gets transformed, the Leaf[Internal] does not.
-  # So we get (Internal | Internal.Config | int | Leaf[Internal])
-  # Note: Internal | Leaf[Internal] might be simplified by Python to just Annotated[Internal, Leaf]
-  # if Python's type system handles it that way, but here they are distinct.
-  assert Internal.Config in get_args(t2)
-  assert Leaf[Internal] in get_args(t2)
+  # The first Internal gets transformed to Annotated[Internal | Internal.Config, WrapValidator(...)], the Leaf[Internal] does not.
+  # So we get (Annotated[...] | int | Leaf[Internal])
+  args = get_args(t2)
+  # Check if Internal.Config is inside the Annotated type
+  assert any(
+    Internal.Config in get_args(arg)[0].__args__
+    if get_origin(arg) is Annotated and hasattr(get_args(arg)[0], "__args__")
+    else False
+    for arg in args
+  )
+  assert Leaf[Internal] in args
 
 
 def test_nested_leaf_markers() -> None:

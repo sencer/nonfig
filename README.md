@@ -144,9 +144,9 @@ class Network:
 
 ### Inheritance & Smart Propagation
 
-`nonfig` supports automatic inheritance. If a subclass of a `@configurable` class
-includes `**kwargs` in its `__init__`, it automatically inherits all configurable
-parameters from its parents.
+`nonfig` supports automatic inheritance.
+- For **dataclasses**, inheritance works natively out of the box.
+- For **standard classes**, if a subclass includes `**kwargs` in its `__init__`, it automatically inherits all configurable parameters from all its parent classes by seamlessly walking the MRO.
 
 ```python
 @configurable
@@ -163,6 +163,36 @@ class Sub(Base):
 
 # Sub.Config now has both 'x' and 'y'
 config = Sub.Config(x=10, y=20)
+```
+
+### Polymorphic Configurations
+
+When a `@configurable` container expects a base component, `nonfig` allows you
+to pass the `.Config` of any subclass. This enables standard object-oriented
+polymorphism to work naturally with configuration objects.
+
+```python
+@configurable
+class BaseComponent:
+  def __init__(self, val: int = 1):
+    self.val = val
+
+
+class SubComponent(BaseComponent):
+  def __init__(self, sub_val: int = 2, **kwargs):
+    super().__init__(**kwargs)
+    self.sub_val = sub_val
+
+
+@configurable
+class System:
+  # Accepts BaseComponent or its subclasses
+  def __init__(self, comp: BaseComponent = DEFAULT):
+    self.comp = comp
+
+
+# Naturally pass a SubComponent.Config where a BaseComponent is expected!
+config = System.Config(comp=SubComponent.Config(val=10, sub_val=20))
 ```
 
 ### External Components (`wrap_external`)

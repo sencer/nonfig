@@ -133,9 +133,10 @@ class Network:
 `nonfig` supports automatic inheritance. If you inherit from a `@configurable` class, the subclass is automatically made configurable.
 
 Furthermore, `nonfig` uses **Smart Parameter Propagation**:
-1.  If your subclass accepts `**kwargs` in `__init__`, `nonfig` assumes you are passing arguments to the base class.
-2.  It automatically adds all configurable parameters from the Base class to the Subclass's Config.
-3.  If you explicitly define a parameter in the Subclass, it overrides the Base parameter.
+1.  For **dataclasses**, inheritance of configurable fields works natively based on standard Python rules.
+2.  For **standard classes**, if your subclass accepts `**kwargs` in `__init__`, `nonfig` automatically walks the MRO (Method Resolution Order) and pulls in all configurable parameters from all base classes into the Subclass's Config.
+3.  This works seamlessly across deep inheritance hierarchies.
+4.  If you explicitly define a parameter in the Subclass, it overrides the Base parameter.
 
 ```python
 @configurable
@@ -156,6 +157,37 @@ config = Sub.Config(x=10, y=20)
 obj = config.make()
 assert obj.x == 10
 assert obj.y == 20
+```
+
+### Polymorphic Configurations
+
+When a `@configurable` container expects a base component, `nonfig` allows you to pass the `.Config` of any subclass. This enables standard object-oriented polymorphism to work naturally with configuration objects.
+
+```python
+@configurable
+class BaseComponent:
+  def __init__(self, val: int = 1):
+    self.val = val
+
+
+class SubComponent(BaseComponent):
+  def __init__(self, sub_val: int = 2, **kwargs):
+    super().__init__(**kwargs)
+    self.sub_val = sub_val
+
+
+@configurable
+class System:
+  # Accepts BaseComponent or its subclasses
+  def __init__(self, comp: BaseComponent = DEFAULT):
+    self.comp = comp
+
+
+# You can naturally pass a SubComponent.Config where a BaseComponent is expected!
+config = System.Config(comp=SubComponent.Config(val=10, sub_val=20))
+obj = config.make()
+assert isinstance(obj.comp, SubComponent)
+assert obj.comp.val == 10
 ```
 
 ### Cross-Field Validation

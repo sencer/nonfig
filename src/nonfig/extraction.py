@@ -368,7 +368,22 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
   # Transform configurable classes to T | T.Config
   config_cls = _get_config_class(type_ann)
   if config_cls is not None and config_cls is not type_ann:
-    return type_ann | config_cls
+    from pydantic import ValidatorFunctionWrapHandler, WrapValidator
+
+    from nonfig.models import MakeableModel
+
+    def _polymorphic_config_validator(
+      v: Any, handler: ValidatorFunctionWrapHandler, _: Any
+    ) -> Any:
+      # Allow any MakeableModel instance (covariance)
+      if isinstance(v, MakeableModel):
+        return v
+      return handler(v)
+
+    # Use Annotated with WrapValidator to bypass strict type checking for subclasses
+    return Annotated[
+      type_ann | config_cls, WrapValidator(_polymorphic_config_validator)
+    ]
 
   return type_ann
 
@@ -397,6 +412,11 @@ def _get_config_class_for_type(cls: Any) -> type[MakeableModel[Any]] | None:
   config_cls = getattr(cls, "Config", None)
   if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
     return config_cls
+
+  # Allow polymorphic assignment if the class itself is already a generated Config class
+  if isinstance(cls, type) and issubclass(cls, MakeableModel):
+    return cls
+
   return None
 
 
