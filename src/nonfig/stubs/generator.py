@@ -296,6 +296,18 @@ def _is_primitive_or_container(type_str: str) -> bool:
   if type_str in _PRIMITIVE_TYPES:
     return True
 
+  # Special typing constructs (Union, Optional, etc.)
+  if type_str in {
+    "Union",
+    "Optional",
+    "Literal",
+    "Annotated",
+    "Callable",
+    "Any",
+    "Type",
+  }:
+    return True
+
   # Generic container (list[int], dict[str, float], etc.)
   type_lower = type_str.lower()
   return any(type_lower.startswith(prefix.lower()) for prefix in _CONTAINER_PREFIXES)
@@ -318,7 +330,8 @@ def _should_transform_to_config(
   Non-primitive types in Hyper[] must be configurable classes, so they
   should use .Config in the Config class's __init__ signature.
   """
-
+  if type_str.endswith(".Config") or type_str.endswith(".ConfigDict"):
+    return False
   if type_str in aliases:
     return False
   if _is_primitive_or_container(type_str):
@@ -613,14 +626,26 @@ def _generate_class_stub(
   # Instance attribute declarations (for dataclasses)
   if info.params:
     for param in info.params:
-      lines.append(f"    {param.name}: {param.type_annotation}")
+      config_type = _transform_to_config_type(
+        param.type_annotation,
+        aliases,
+        is_leaf=param.is_leaf,
+        configurable_names=configurable_names,
+      )
+      lines.append(f"    {param.name}: {config_type}")
 
   # __init__ signature
   if info.params:
     init_params: list[str] = []
     for param in info.params:
+      config_type = _transform_to_config_type(
+        param.type_annotation,
+        aliases,
+        is_leaf=param.is_leaf,
+        configurable_names=configurable_names,
+      )
       default_str = _format_default(param.default_value)
-      init_params.append(f"{param.name}: {param.type_annotation}{default_str}")
+      init_params.append(f"{param.name}: {config_type}{default_str}")
     init_sig = ", ".join(init_params)
     lines.append(f"    def __init__(self, {init_sig}) -> None: ...")
   else:
@@ -640,8 +665,14 @@ def _generate_function_stub(
   lines.append('    """Bound function with hyperparameters as attributes."""')
 
   for param in info.params:
+    config_type = _transform_to_config_type(
+      param.type_annotation,
+      aliases,
+      is_leaf=param.is_leaf,
+      configurable_names=configurable_names,
+    )
     lines.append("    @property")
-    lines.append(f"    def {param.name}(self) -> {param.type_annotation}: ...")
+    lines.append(f"    def {param.name}(self) -> {config_type}: ...")
 
   call_params: list[str] = []
   for name, type_ann, default in info.call_params:
@@ -733,7 +764,13 @@ def _generate_function_stub(
   # Expose default hyperparameters as CLASS attributes
   for param in info.params:
     if param.default_value is not None:
-      lines.append(f"    {param.name}: ClassVar[{param.type_annotation}]")
+      config_type = _transform_to_config_type(
+        param.type_annotation,
+        aliases,
+        is_leaf=param.is_leaf,
+        configurable_names=configurable_names,
+      )
+      lines.append(f"    {param.name}: ClassVar[{config_type}]")
 
   # __new__ to handle call behavior
   all_params: list[str] = []
@@ -743,8 +780,14 @@ def _generate_function_stub(
     else:
       all_params.append(f"{name}: {type_ann}")
   for param in info.params:
+    config_type = _transform_to_config_type(
+      param.type_annotation,
+      aliases,
+      is_leaf=param.is_leaf,
+      configurable_names=configurable_names,
+    )
     default_str = _format_default(param.default_value)
-    all_params.append(f"{param.name}: {param.type_annotation}{default_str}")
+    all_params.append(f"{param.name}: {config_type}{default_str}")
 
   all_call_sig = ", ".join(all_params)
   lines.append(f"    def __new__(cls, {all_call_sig}) -> {info.return_type}: ...")
