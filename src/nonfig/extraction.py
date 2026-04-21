@@ -492,6 +492,87 @@ def _instantiate_default_config(
       ) from e
 
 
+def _handle_default_sentinel(
+  param_name: str,
+  field_type: Any,
+  transformed_type: Any,
+  constraint_kwargs: dict[str, Any],
+  is_leaf: bool,
+  overrides: dict[str, Any] | None = None,
+) -> tuple[Any, FieldInfo]:
+  """Handle DEFAULT sentinel in create_field_info."""
+  if is_leaf:
+    type_name = getattr(field_type, "__name__", str(field_type))
+    raise TypeError(
+      f"Parameter '{param_name}' is marked as Leaf[{type_name}] and cannot use DEFAULT. "
+      + "Leaf parameters require a concrete instance or a default value."
+    )
+
+  # DEFAULT sentinel - instantiate the type's Config if available
+  config_cls = _get_config_class(field_type)
+  if config_cls is not None:
+    default_config = _instantiate_default_config(
+      config_cls, param_name, overrides=overrides
+    )
+    return (transformed_type, Field(default=default_config, **constraint_kwargs))
+
+  # Handle container types with DEFAULT: use empty container
+  origin = get_origin(field_type)
+
+  if is_sequence_origin(origin):
+    # Handle fixed-size tuples specially
+    if origin is tuple:
+      args = get_args(field_type)
+      if args and args[-1] is not ...:
+        # Fixed-size tuple. Try to instantiate each element if it's configurable.
+        element_configs = []
+        for i, arg in enumerate(args):
+          arg_config_cls = _get_config_class(arg)
+          if arg_config_cls is not None:
+            element_configs.append((i, arg_config_cls))
+          else:
+            # If any element is not configurable, we can't automatically
+            # instantiate the whole tuple with DEFAULT.
+            break
+        else:
+          # All elements are configurable.
+          def tuple_default_factory() -> tuple[Any, ...]:
+            return tuple(
+              _instantiate_default_config(cls, f"{param_name}[{i}]")
+              for i, cls in element_configs
+            )
+
+          return (
+            transformed_type,
+            Field(default_factory=tuple_default_factory, **constraint_kwargs),
+          )
+
+    # If origin is a concrete class (like list, tuple, deque), use it as factory
+    if isinstance(origin, type) and not inspect.isabstract(origin):
+      return (transformed_type, Field(default_factory=origin, **constraint_kwargs))
+    # Fallback for abstract types (Sequence, MutableSequence)
+    return (transformed_type, Field(default_factory=list, **constraint_kwargs))
+
+  if is_mapping_origin(origin):
+    # If origin is a concrete class (like dict, OrderedDict), use it as factory
+    if isinstance(origin, type) and not inspect.isabstract(origin):
+      return (transformed_type, Field(default_factory=origin, **constraint_kwargs))
+    # Fallback for abstract types (Mapping, MutableMapping)
+    return (transformed_type, Field(default_factory=dict, **constraint_kwargs))
+
+  if is_set_origin(origin):
+    if origin is frozenset:
+      return (transformed_type, Field(default_factory=frozenset, **constraint_kwargs))
+    # set or abstract
+    return (transformed_type, Field(default_factory=set, **constraint_kwargs))
+
+  # DEFAULT used with non-Config type - this is an error
+  type_name = getattr(field_type, "__name__", str(field_type))
+  raise TypeError(
+    f"DEFAULT can only be used with nested Config types, but parameter '{param_name}' has type '{type_name}'. Use a concrete default value instead."
+  )
+
+
 def create_field_info(  # noqa: PLR0913
   param_name: str,
   field_type: Any,
@@ -548,48 +629,13 @@ def create_field_info(  # noqa: PLR0913
     return (transformed_type, Field(..., **constraint_kwargs))
 
   if isinstance(default_value, DefaultSentinel):
-    if is_leaf:
-      type_name = getattr(field_type, "__name__", str(field_type))
-      raise TypeError(
-        f"Parameter '{param_name}' is marked as Leaf[{type_name}] and cannot use DEFAULT. "
-        + "Leaf parameters require a concrete instance or a default value."
-      )
-
-    # DEFAULT sentinel - instantiate the type's Config if available
-    config_cls = _get_config_class(field_type)
-    if config_cls is not None:
-      default_config = _instantiate_default_config(
-        config_cls, param_name, overrides=overrides
-      )
-      return (transformed_type, Field(default=default_config, **constraint_kwargs))
-
-    # Handle container types with DEFAULT: use empty container
-    origin = get_origin(field_type)
-
-    if is_sequence_origin(origin):
-      # If origin is a concrete class (like list, tuple, deque), use it as factory
-      if isinstance(origin, type) and not inspect.isabstract(origin):
-        return (transformed_type, Field(default_factory=origin, **constraint_kwargs))
-      # Fallback for abstract types (Sequence, MutableSequence)
-      return (transformed_type, Field(default_factory=list, **constraint_kwargs))
-
-    if is_mapping_origin(origin):
-      # If origin is a concrete class (like dict, OrderedDict), use it as factory
-      if isinstance(origin, type) and not inspect.isabstract(origin):
-        return (transformed_type, Field(default_factory=origin, **constraint_kwargs))
-      # Fallback for abstract types (Mapping, MutableMapping)
-      return (transformed_type, Field(default_factory=dict, **constraint_kwargs))
-
-    if is_set_origin(origin):
-      if origin is frozenset:
-        return (transformed_type, Field(default_factory=frozenset, **constraint_kwargs))
-      # set or abstract
-      return (transformed_type, Field(default_factory=set, **constraint_kwargs))
-
-    # DEFAULT used with non-Config type - this is an error
-    type_name = getattr(field_type, "__name__", str(field_type))
-    raise TypeError(
-      f"DEFAULT can only be used with nested Config types, but parameter '{param_name}' has type '{type_name}'. Use a concrete default value instead."
+    return _handle_default_sentinel(
+      param_name,
+      field_type,
+      transformed_type,
+      constraint_kwargs,
+      is_leaf,
+      overrides=overrides,
     )
 
   # Handle configurable items or direct Config classes as defaults
