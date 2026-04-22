@@ -389,7 +389,16 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
 
 
 @functools.lru_cache(maxsize=128)
-def _get_config_class_for_type(cls: Any) -> type[MakeableModel[Any]] | None:
+def _get_config_class_for_type(
+  cls: Any,
+) -> (
+  type[MakeableModel[Any]]
+  | tuple[Any, ...]
+  | list[Any]
+  | set[Any]
+  | frozenset[Any]
+  | None
+):
   """Cached helper for types."""
   # Handle Union types recursively (return the first member that has a Config)
   origin = get_origin(cls)
@@ -420,7 +429,16 @@ def _get_config_class_for_type(cls: Any) -> type[MakeableModel[Any]] | None:
   return None
 
 
-def _get_config_class(value: Any) -> type[MakeableModel[Any]] | None:
+def _get_config_class(
+  value: Any,
+) -> (
+  type[MakeableModel[Any]]
+  | tuple[Any, ...]
+  | list[Any]
+  | set[Any]
+  | frozenset[Any]
+  | None
+):
   """Get the Config class for a field type or default value, if available."""
   # Handle Annotated
   if get_origin(value) is Annotated:
@@ -439,11 +457,21 @@ def _get_config_class(value: Any) -> type[MakeableModel[Any]] | None:
     return _get_config_class_for_type(value)
 
   # Instances of MakeableModel
+  from nonfig.models import MakeableModel
+
   if isinstance(value, MakeableModel):
     return type(value)
 
   # Callables with a .Config attribute (e.g. @configurable functions)
   if not callable(value):
+    # Check for collections of configurable items (tuples, lists, etc.)
+    # We only handle them if they are non-empty and all elements are configurable
+    if (
+      isinstance(value, tuple | list | set | frozenset)
+      and value
+      and all(_get_config_class(v) is not None for v in value)
+    ):
+      return value  # Return the value itself to indicate it's configurable
     return None
 
   config_cls = getattr(value, "Config", None)
@@ -454,24 +482,42 @@ def _get_config_class(value: Any) -> type[MakeableModel[Any]] | None:
 
 
 def _instantiate_default_config(
-  config_cls: type[MakeableModel[Any]],
+  config_cls_or_val: Any,
   param_name: str,
   overrides: dict[str, Any] | None = None,
-) -> MakeableModel[Any]:
+) -> Any:
   """Instantiate a default config, checking for circular dependencies.
 
   Args:
-    config_cls: The Config class to instantiate
+    config_cls_or_val: The Config class to instantiate, or a collection of configurable items.
     param_name: Name of the parameter (for error messages)
     overrides: Optional dictionary of overrides to apply to the default config
 
   Returns:
-    An instance of the config class with default values
+    An instance of the config class, or a collection of instantiated configs.
 
   Raises:
     ValueError: If circular dependency is detected
     TypeError: If config doesn't have a callable 'make' method or instantiation fails
   """
+  from nonfig.models import MakeableModel
+
+  # Handle collections of configurable items (tuple, list, etc.)
+  if not isinstance(config_cls_or_val, type) or not issubclass(
+    config_cls_or_val, MakeableModel
+  ):
+    if isinstance(config_cls_or_val, tuple | list | set | frozenset):
+      # Recursive instantiation for each element
+      items = [
+        _instantiate_default_config(cls, f"{param_name}[{i}]")
+        if (cls := _get_config_class(v)) is not None
+        else v
+        for i, v in enumerate(config_cls_or_val)
+      ]
+      return type(config_cls_or_val)(items)
+    return config_cls_or_val
+
+  config_cls = config_cls_or_val
   config_name = f"{config_cls.__module__}.{config_cls.__qualname__}"
 
   with ConfigCreationContext(config_name, _config_creation_stack, param_name):
@@ -510,9 +556,19 @@ def _handle_default_sentinel(
 
   # DEFAULT sentinel - instantiate the type's Config if available
   config_cls = _get_config_class(field_type)
+  actual_overrides = overrides
+
+  # If overrides are present for this field, they take precedence
+  if overrides and param_name in overrides:
+    # Get the overridden type (might be a Config or a configurable class)
+    overridden_type = overrides[param_name]
+    config_cls = _get_config_class(overridden_type)
+    # The overrides passed to _instantiate_default_config should be the nested ones
+    _, _, _, actual_overrides = unwrap_hyper(overridden_type)
+
   if config_cls is not None:
     default_config = _instantiate_default_config(
-      config_cls, param_name, overrides=overrides
+      config_cls, param_name, overrides=actual_overrides
     )
     return (transformed_type, Field(default=default_config, **constraint_kwargs))
 
@@ -538,8 +594,10 @@ def _handle_default_sentinel(
           # All elements are configurable.
           def tuple_default_factory() -> tuple[Any, ...]:
             return tuple(
-              _instantiate_default_config(cls, f"{param_name}[{i}]")
-              for i, cls in element_configs
+              _instantiate_default_config(config_cls, f"{param_name}[{i}]")
+              if (config_cls := _get_config_class(arg)) is not None
+              else arg
+              for i, arg in enumerate(args)
             )
 
           return (
@@ -754,6 +812,7 @@ def _extract_init_params(
   """Extract parameters from a class's __init__ method."""
   params: dict[str, tuple[Any, FieldInfo]] = {}
 
+  # Use getattr to get the correct (possibly inherited) __init__
   init_method = cls.__init__
   sig = inspect.signature(init_method)
   hints = get_type_hints_safe(init_method)

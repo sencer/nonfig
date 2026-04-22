@@ -116,6 +116,33 @@ trainer = config.make()
 assert isinstance(trainer.optimizer, Optimizer)
 ```
 
+### Deep Specialization (Bracket Syntax)
+
+You can specialize any `@configurable` class or function at runtime using bracket
+syntax. This creates a new specialized component with updated hyperparameters,
+allowing for easy "currying" of configurations and deep overrides.
+
+```python
+# Create a specialized Client that uses a specific SubA as its default module
+# This returns a new @configurable class!
+SpecializedClient = Client[{"module": SubA, "other": {"x": 42}}]
+
+# Instantiate the specialized configuration
+config = SpecializedClient.Config()
+instance = config.make()
+```
+
+Bracket syntax supports **recursive specialization** via nested dictionaries and
+works with functions through the `.Type` proxy:
+
+```python
+# Deep specialization of a nested hierarchy
+SpecAdapter = Adapter[{"manager": {"comp": ComponentA[{"x": 100}]}}]
+
+# Specialize a function's hyperparameters
+SpecProcess = process.Type[{"lr": 0.001}]
+```
+
 ### Validation & Constraints
 
 Use `Hyper[T, ...]` to attach Pydantic-style constraints to your parameters. These

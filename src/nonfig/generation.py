@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 __all__ = ["configurable", "wrap_external"]
 
 # Lock for thread-safe decoration
-_decoration_lock = threading.Lock()
+_decoration_lock = threading.RLock()
 
 # Reserved Pydantic field names that cannot be used as Config field names
 _RESERVED_PYDANTIC_NAMES = {"model_config", "model_fields", "model_computed_fields"}
@@ -134,6 +134,8 @@ def configurable(target: Callable[..., Any]) -> Callable[..., Any]: ...
 
 def configurable[T](
   target: type[T] | Callable[..., Any],
+  *,
+  overrides: dict[str, Any] | None = None,
 ) -> type[T] | Callable[..., Any]:
   """
   Make a class or function configurable.
@@ -173,9 +175,9 @@ def configurable[T](
     ```
   """
   if isinstance(target, type):
-    return _configurable_class(target)
+    return _configurable_class(target, overrides=overrides)
   if callable(target):
-    return _configurable_function(target)
+    return _configurable_function(target, overrides=overrides)
   raise TypeError(
     f"@configurable requires a class or function, got {type(target).__name__}: {target!r}"
   )
@@ -271,77 +273,192 @@ def wrap_external(
   )
 
 
+def _resolve_base_type(current_type: Any) -> Any:
+  """Resolve the real base class from Annotated or Union types."""
+  from types import UnionType
+  from typing import Annotated, Union, get_args, get_origin
+
+  base_type = current_type
+  if get_origin(base_type) is Annotated:
+    base_type = get_args(base_type)[0]
+
+  if get_origin(base_type) in (Union, UnionType):
+    for arg in get_args(base_type):
+      from nonfig.models import MakeableModel
+
+      if isinstance(arg, type) and not issubclass(arg, MakeableModel):
+        return arg
+  return base_type
+
+
+def _handle_type_override(
+  name: str,
+  resolved_type: Any,
+  current_type: Any,
+  default: Any,
+  target_name: str,
+) -> tuple[Any, FieldInfo]:
+  """Process a type-level parameter override."""
+  from nonfig.extraction import _get_config_class, create_field_info, unwrap_hyper
+  from nonfig.models import DefaultSentinel
+
+  inner_type, constraints, new_is_leaf, ext_overrides = unwrap_hyper(resolved_type)
+
+  # Preserve original is_leaf/constraints/overrides if not provided by the new type
+  _, orig_constraints, orig_is_leaf, orig_ext_overrides = unwrap_hyper(current_type)
+  final_is_leaf = new_is_leaf or orig_is_leaf
+  final_constraints = constraints or orig_constraints
+  final_overrides = ext_overrides or orig_ext_overrides
+
+  # If the new type is a single configurable class, we should use DEFAULT as the new default
+  # so it gets auto-instantiated, UNLESS it's a Leaf.
+  # We check both the new type and the original field for Leaf status.
+  new_default = default
+  if (
+    not final_is_leaf
+    and isinstance(inner_type, type)
+    and _get_config_class(inner_type) is not None
+  ):
+    new_default = DefaultSentinel()
+  elif final_is_leaf:
+    # For Leaf fields, the specialized type itself is the new default value
+    new_default = inner_type
+
+  return create_field_info(
+    name,
+    inner_type,
+    new_default,
+    final_constraints,
+    target_name,
+    is_leaf=final_is_leaf,
+    overrides=final_overrides,
+  )
+
+
+def _handle_param_override(
+  name: str,
+  override_val: Any,
+  current_type: Any,
+  default: Any,
+  target_name: str,
+) -> tuple[Any, FieldInfo]:
+  """Process a single parameter override (type or value)."""
+  from typing import get_origin
+
+  from nonfig.extraction import create_field_info, has_hyper_marker, unwrap_hyper
+
+  resolved_type = override_val
+
+  # Support recursive dict specialization: {"manager": {"strategies": ...}}
+  if isinstance(override_val, dict):
+    base_type = _resolve_base_type(current_type)
+    if hasattr(base_type, "__class_getitem__"):
+      resolved_type = base_type[override_val]
+    else:
+      # If it doesn't support brackets, we can't specialize it
+      raise TypeError(
+        f"Cannot specialize parameter '{name}' with a dictionary because its type "
+        + f"'{getattr(base_type, '__name__', str(base_type))}' is not configurable or does not support brackets."
+      )
+
+  # Pydantic uses PydanticUndefined for required fields
+  if default is PydanticUndefined:
+    default = inspect.Parameter.empty
+
+  # Distinguish between type overrides and value overrides
+  from types import UnionType
+
+  is_type_override = (
+    isinstance(resolved_type, type | UnionType)
+    or get_origin(resolved_type) is not None
+    or has_hyper_marker(resolved_type)
+    or hasattr(resolved_type, "Config")
+  )
+
+  if is_type_override:
+    return _handle_type_override(
+      name, resolved_type, current_type, default, target_name
+    )
+
+  # Value override: keep existing type, change default
+  inner_type, constraints, is_leaf, ext_overrides = unwrap_hyper(current_type)
+  return create_field_info(
+    name,
+    inner_type,
+    resolved_type,  # The value from the dict becomes the new default
+    constraints,
+    target_name,
+    is_leaf=is_leaf,
+    overrides=ext_overrides,
+  )
+
+
+def _handle_kwargs_override(
+  name: str,
+  override_val: Any,
+  target_name: str,
+) -> tuple[Any, FieldInfo]:
+  """Process a single **kwargs parameter override."""
+  from nonfig.extraction import create_field_info, unwrap_hyper
+
+  try:
+    inner_type, constraints, is_leaf, ext_overrides = unwrap_hyper(override_val)
+  except Exception as e:
+    raise TypeError(
+      f"Invalid type override for parameter '{name}': {override_val!r}. "
+      + "Expected a type or Hyper[T] annotation."
+    ) from e
+
+  return create_field_info(
+    name,
+    inner_type,
+    inspect.Parameter.empty,
+    constraints,
+    target_name,
+    is_leaf=is_leaf,
+    overrides=ext_overrides,
+  )
+
+
 def _apply_wrap_overrides(
   target: Any,
   params: dict[str, tuple[Any, FieldInfo]],
   overrides: dict[str, Any],
 ) -> None:
   """Apply parameter overrides to extracted parameters."""
-  from nonfig.extraction import create_field_info, unwrap_hyper
-
   target_name = getattr(target, "__name__", type(target).__name__)
   sig = inspect.signature(target)
   has_kwargs = any(
     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
   )
 
-  for name, new_type in overrides.items():
+  for name, override_val in overrides.items():
     if name in params:
-      # Re-create field info with new type
-      # We preserve the existing default if possible
-      _, field_info = params[name]
-      default = field_info.default
-      # Pydantic uses PydanticUndefined for required fields, but create_field_info expects inspect.Parameter.empty
-      if default is PydanticUndefined:
-        default = inspect.Parameter.empty
-
-      inner_type, constraints, is_leaf, ext_overrides = unwrap_hyper(new_type)
-
-      params[name] = create_field_info(
-        name,
-        inner_type,
-        default,
-        constraints,
-        target_name,
-        is_leaf=is_leaf,
-        overrides=ext_overrides,
+      current_type, field_info = params[name]
+      params[name] = _handle_param_override(
+        name, override_val, current_type, field_info.default, target_name
       )
     elif has_kwargs:
-      # Add new field for **kwargs
-      try:
-        inner_type, constraints, is_leaf, ext_overrides = unwrap_hyper(new_type)
-      except Exception as e:
-        raise TypeError(
-          f"Invalid type override for parameter '{name}': {new_type!r}. "
-          + "Expected a type or Hyper[T] annotation."
-        ) from e
-
-      params[name] = create_field_info(
-        name,
-        inner_type,
-        inspect.Parameter.empty,
-        constraints,
-        target_name,
-        is_leaf=is_leaf,
-        overrides=ext_overrides,
-      )
+      params[name] = _handle_kwargs_override(name, override_val, target_name)
     else:
       raise ValueError(
         f"Cannot override parameter '{name}' for '{target_name}' because it is not in the signature and the target does not accept **kwargs."
       )
 
 
-def _configurable_class[T](cls: type[T]) -> type[T]:
+def _configurable_class[T](
+  cls: type[T], *, overrides: dict[str, Any] | None = None
+) -> type[T]:
   """Apply configurable to a class or dataclass."""
   # Fast path: check if THIS class has its OWN Config (not inherited)
-  if "Config" in cls.__dict__:
+  if not overrides and "Config" in cls.__dict__:
     config_attr = cls.__dict__["Config"]
     if isinstance(config_attr, type) and issubclass(config_attr, MakeableModel):
       return cls
 
   with _decoration_lock:
     # Double-check after acquiring lock - check cls.__dict__ to avoid inherited Config
-    if "Config" in cls.__dict__:
+    if not overrides and "Config" in cls.__dict__:
       config_attr = cls.__dict__["Config"]
       if isinstance(config_attr, type) and issubclass(config_attr, MakeableModel):
         return cls
@@ -349,15 +466,67 @@ def _configurable_class[T](cls: type[T]) -> type[T]:
     # Extract parameters
     params = extract_class_params(cls)
 
+    # Apply overrides if present
+    if overrides:
+      _apply_wrap_overrides(cls, params, overrides)
+
     # Create the Config class (includes validation hook if present)
     config_cls = _create_class_config(cls, params)
 
-    # Attach to the original class
-    cls.Config = config_cls
+    if not overrides:
+      # Attach to the original class
+      cls.Config = config_cls
 
-    # Inject __init_subclass__ for recursive configurability
-    # This ensures subclasses are also marked as configurable
-    _inject_init_subclass(cls)
+      # Add specialization support via brackets: Client[module: Sub]
+      # Capture the original __class_getitem__ before we overwrite it.
+      # This handles the case where the class defines its OWN __class_getitem__
+      # (e.g. a custom one in the class body). super() can only see *inherited*
+      # methods, so it would miss a method living in cls.__dict__ itself.
+      original_cgi = cls.__dict__.get("__class_getitem__")
+
+      def _specialize_class(cls_arg: type[Any], overrides_arg: Any) -> Any:
+        if not isinstance(overrides_arg, dict):
+          # Fallback for standard generics: Client[T]
+          # 1. If the class had its own __class_getitem__ before we overwrote it, use it.
+          if original_cgi is not None:
+            if isinstance(original_cgi, classmethod):
+              # Access the underlying function safely. We cast to Any to bypass
+              # reportUnknownMemberType since __func__ on classmethod is often opaque to static checkers.
+              fn = cast("Any", original_cgi).__func__
+              return fn(cls_arg, overrides_arg)
+            # It's already a direct callable
+            return original_cgi(cls_arg, overrides_arg)
+          # 2. Otherwise delegate to the inherited one via super() (e.g. Generic.__class_getitem__).
+          s = super(cls, cls_arg)
+          if hasattr(s, "__class_getitem__"):
+            return s.__class_getitem__(overrides_arg)  # pyright: ignore[reportUnknownMemberType]
+          raise TypeError(
+            f"Specialization requires a dictionary of overrides, got {type(overrides_arg).__name__}"
+          )
+
+        # Create a new subclass that inherits from the original
+        # We don't need to define any new methods, just make it configurable with overrides
+        class Specialized(cls_arg):
+          pass
+
+        Specialized.__name__ = f"{cls_arg.__name__}_Spec"
+        Specialized.__module__ = cls_arg.__module__
+        Specialized.__nonfig_specialized__ = True
+
+        # Apply configurable with overrides
+        return configurable(Specialized, overrides=overrides_arg)
+
+      # Use setattr because __class_getitem__ is special
+      setattr(cls, "__class_getitem__", classmethod(_specialize_class))
+
+      # Inject __init_subclass__ for recursive configurability
+      # This ensures subclasses are also marked as configurable
+      _inject_init_subclass(cls)
+    else:
+      # For specialized classes, we only return the class with Config attached to it
+      # but we don't want to inject __init_subclass__ again or add brackets to it
+      # (though they will have them via inheritance)
+      cls.Config = config_cls
 
     return cls
 
@@ -520,22 +689,28 @@ def _create_class_make_method[T](
   return make_nested
 
 
-def _configurable_function(func: Callable[..., Any]) -> Callable[..., Any]:
+def _configurable_function(
+  func: Callable[..., Any], *, overrides: dict[str, Any] | None = None
+) -> Callable[..., Any]:
   """Apply configurable to a function."""
-  if hasattr(func, "Config"):
+  if not overrides and hasattr(func, "Config"):
     return func
 
   with _decoration_lock:
-    if hasattr(func, "Config"):
+    if not overrides and hasattr(func, "Config"):
       return func
 
     # Check if it's a method (has self parameter)
     sig = inspect.signature(func)
-    params = list(sig.parameters.keys())
-    skip_first = bool(params and params[0] in ("self", "cls"))
+    params_keys = list(sig.parameters.keys())
+    skip_first = bool(params_keys and params_keys[0] in ("self", "cls"))
 
     # Extract only Hyper parameters
     hyper_params = extract_function_hyper_params(func, skip_first=skip_first)
+
+    # Apply overrides if present
+    if overrides:
+      _apply_wrap_overrides(func, hyper_params, overrides)
 
     # Create Config class (includes validation hook if present)
     config_cls = _create_function_config(func, hyper_params)
@@ -547,18 +722,19 @@ def _configurable_function(func: Callable[..., Any]) -> Callable[..., Any]:
     func.Config = config_cls
     func.Type = type_proxy
 
-    # Expose default hyperparameters as attributes on the function
-    for name, (_, field_info) in hyper_params.items():
-      # Only expose if we have a concrete default value
-      if (
-        field_info.default is not None
-        and field_info.default is not ...
-        and field_info.default is not PydanticUndefined
-      ):
-        # If default is a MakeableModel, we might want to expose it or its make() result?
-        # The user request implies accessing attributes like 'window', which are primitive values usually.
-        # For now, just expose the default value as is.
-        setattr(func, name, field_info.default)
+    if not overrides:
+      # Expose default hyperparameters as attributes on the function
+      for name, (_, field_info) in hyper_params.items():
+        # Only expose if we have a concrete default value
+        if (
+          field_info.default is not None
+          and field_info.default is not ...
+          and field_info.default is not PydanticUndefined
+        ):
+          # If default is a MakeableModel, we might want to expose it or its make() result?
+          # The user request implies accessing attributes like 'window', which are primitive values usually.
+          # For now, just expose the default value as is.
+          setattr(func, name, field_info.default)
 
     # Return original function (monkey-patched)
     return func
@@ -683,6 +859,49 @@ def _create_type_proxy(
 
   class _TypeProxy:
     Config = config_cls
+
+    def __class_getitem__(cls, overrides_arg: Any) -> Any:
+      if not isinstance(overrides_arg, dict):
+        raise TypeError(
+          f"Specialization requires a dictionary of overrides, got {type(overrides_arg).__name__}"
+        )
+
+      cached_defaults: dict[str, Any] | None = None
+
+      # Create a new function that calls the original but with different Hyper defaults
+      def specialized_wrapper(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cached_defaults
+        # If it has a Config, it means it was successfully decorated.
+        # We want to use the specialized defaults from its Config.
+        if cached_defaults is None and hasattr(specialized_wrapper, "Config"):
+          config_inst = cast("Any", specialized_wrapper).Config()
+          # Get the bound hyperparameters (make() result) to use as defaults
+          # But we must avoid calling recursive_make on them here to prevent recursion
+          # if any of them are also specialized functions.
+          # For a function Config, the bound params are available in .__dict__
+          # excluding Pydantic's internal fields.
+          cached_defaults = {
+            k: v for k, v in config_inst.__dict__.items() if not k.startswith("model_")
+          }
+
+        if cached_defaults is not None:
+          # Merge defaults with provided kwargs
+          # kwargs take precedence over specialized defaults
+          final_kwargs = cached_defaults | kwargs
+          return func(*args, **final_kwargs)
+
+        # Fallback for during decoration or if Config failed
+        return func(*args, **kwargs)
+
+      # Propagate name and doc
+      specialized_wrapper.__name__ = f"{func.__name__}_Spec"
+      specialized_wrapper.__doc__ = func.__doc__
+      specialized_wrapper.__module__ = func.__module__
+      specialized_wrapper.__signature__ = inspect.signature(func)
+      specialized_wrapper.__nonfig_specialized__ = True
+
+      # Apply configurable with overrides
+      return configurable(specialized_wrapper, overrides=overrides_arg)
 
   _TypeProxy.__name__ = f"{func.__name__}Type"
   _TypeProxy.__qualname__ = f"{func.__qualname__}.Type"

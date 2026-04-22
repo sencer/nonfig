@@ -121,3 +121,22 @@ def test_nested_leaf_markers() -> None:
   # This is handled by passing is_leaf=True to transform_type_for_nesting.
   t2 = transform_type_for_nesting(Internal, is_leaf=True)
   assert t2 == Internal
+
+
+def test_makeable_model_class_as_leaf_is_not_auto_made():
+  """Verify that a configurable class as a Leaf[type] default is not auto-instantiated."""
+
+  @configurable
+  @dataclass
+  class ComponentA:
+    x: int = 1
+
+  @configurable
+  @dataclass
+  class Registry:
+    component_cls: Leaf[type] = ComponentA
+
+  config = Registry.Config()
+  instance = config.make()
+  assert instance.component_cls is ComponentA
+  assert isinstance(instance.component_cls, type)

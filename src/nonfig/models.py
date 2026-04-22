@@ -214,6 +214,10 @@ def is_nested_type(value: Any) -> bool:
 
   # Handle classes (for default values that might be the class itself)
   if isinstance(value, type):
+    # If it's a dynamic 'Specialized' class, we want to instantiate it
+    if getattr(value, "__nonfig_specialized__", False) and hasattr(value, "Config"):
+      return True
+
     try:
       # Use cast to Any to avoid "type[Unknown]" issues in basedpyright
       v_type = cast("Any", value)
@@ -222,9 +226,6 @@ def is_nested_type(value: Any) -> bool:
       # Check if it has a Config attribute that is a MakeableModel
       config_cls = getattr(v_type, "Config", None)
       if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
-        return True
-      # Check if it IS a generated Config class that inherits from some MakeableModel
-      if issubclass(v_type, MakeableModel):
         return True
     except TypeError:
       pass
@@ -246,17 +247,17 @@ def _needs_transform(item: Any) -> bool:
   Only returns True for items that ARE models or ARE containers that
   might contain models (i.e. we must recurse).
   """
-  return isinstance(
-    item,
-    MakeableModel
-    | list
-    | dict
-    | tuple
-    | set
-    | frozenset
-    | BoundFunction
-    | DefaultSentinel,
-  )
+  if isinstance(item, MakeableModel | DefaultSentinel | BoundFunction):
+    return True
+
+  # Handle configurable functions (not classes) as literals
+  if callable(item) and hasattr(item, "Config"):
+    # If it's a class, only handle if it's a dynamic 'Specialized' class
+    if isinstance(item, type):
+      return getattr(item, "__nonfig_specialized__", False)
+    return True
+
+  return isinstance(item, list | dict | tuple | set | frozenset)
 
 
 def recursive_make(value: Any, visited: set[int] | None = None) -> Any:
@@ -282,6 +283,14 @@ def recursive_make(value: Any, visited: set[int] | None = None) -> Any:
   # Initialize visited set on first call
   if visited is None:
     visited = set()
+
+  # Handle literal configurable items (functions or objects with .Config)
+  # We avoid regular classes here because some tests use classes themselves as hyperparameters.
+  if not isinstance(value, MakeableModel) and hasattr(value, "Config"):
+    # We used to handle 'Specialized' dynamic classes here, but that created
+    # an inconsistency where regular classes stayed as types but specialized ones
+    # became instances. We now let them stay as types.
+    return value
 
   # Make MakeableModel instances with cycle detection
   # We track "in_progress" objects in the current recursion path only.
