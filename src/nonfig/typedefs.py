@@ -184,6 +184,11 @@ if TYPE_CHECKING:
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T_co: ...
 
+    @classmethod
+    def __class_getitem__(
+      cls, overrides: Any
+    ) -> Any: ...  # allows Foo[{...}] specialization syntax
+
 else:
   # Runtime placeholder - only used for type checking
   Configurable = None

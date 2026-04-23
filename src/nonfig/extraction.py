@@ -303,6 +303,12 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
   if is_leaf or is_leaf_annotation(type_ann):
     return type_ann
 
+  # Handle literal list/tuple specializations: [Leaf, Leaf] -> tuple[Leaf, Leaf]
+  if isinstance(type_ann, list | tuple) and not get_origin(type_ann):
+    transformed = tuple(transform_type_for_nesting(arg) for arg in type_ann)
+    # Pydantic doesn't support list literals as types, so we use tuple[...]
+    return tuple[transformed]
+
   # Handle generic types recursively
   origin = get_origin(type_ann)
 
@@ -367,7 +373,7 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
 
   # Transform configurable classes to T | T.Config
   config_cls = _get_config_class(type_ann)
-  if config_cls is not None and config_cls is not type_ann:
+  if isinstance(config_cls, type) and config_cls is not type_ann:
     from pydantic import ValidatorFunctionWrapHandler, WrapValidator
 
     from nonfig.models import MakeableModel
@@ -449,9 +455,11 @@ def _get_config_class(
     return None
 
   # Handle UnionType and other type-like objects
-  from types import UnionType
+  from types import GenericAlias, UnionType
 
-  if isinstance(value, type | UnionType):
+  if (
+    isinstance(value, type | UnionType | GenericAlias) or get_origin(value) is not None
+  ):
     if value in {int, float, str, bool}:
       return None
     return _get_config_class_for_type(value)

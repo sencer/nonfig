@@ -291,6 +291,26 @@ def _resolve_base_type(current_type: Any) -> Any:
   return base_type
 
 
+def _is_type_like(v: Any) -> bool:
+  """Check if a value looks like a type or specialization."""
+  from types import UnionType
+  from typing import get_origin
+
+  from nonfig.extraction import has_hyper_marker
+
+  if (
+    isinstance(v, type | UnionType) or get_origin(v) is not None or has_hyper_marker(v)
+  ):
+    return True
+  if hasattr(v, "Config"):
+    # Could be a configurable class (type) or an @configurable function
+    return True
+  if isinstance(v, list | tuple) and v:
+    # A non-empty list/tuple where ALL elements look like types
+    return all(_is_type_like(item) for item in v)
+  return False
+
+
 def _handle_type_override(
   name: str,
   resolved_type: Any,
@@ -316,7 +336,7 @@ def _handle_type_override(
   new_default = default
   if (
     not final_is_leaf
-    and isinstance(inner_type, type)
+    and _is_type_like(inner_type)
     and _get_config_class(inner_type) is not None
   ):
     new_default = DefaultSentinel()
@@ -343,9 +363,8 @@ def _handle_param_override(
   target_name: str,
 ) -> tuple[Any, FieldInfo]:
   """Process a single parameter override (type or value)."""
-  from typing import get_origin
 
-  from nonfig.extraction import create_field_info, has_hyper_marker, unwrap_hyper
+  from nonfig.extraction import create_field_info, unwrap_hyper
 
   resolved_type = override_val
 
@@ -366,14 +385,8 @@ def _handle_param_override(
     default = inspect.Parameter.empty
 
   # Distinguish between type overrides and value overrides
-  from types import UnionType
 
-  is_type_override = (
-    isinstance(resolved_type, type | UnionType)
-    or get_origin(resolved_type) is not None
-    or has_hyper_marker(resolved_type)
-    or hasattr(resolved_type, "Config")
-  )
+  is_type_override = _is_type_like(resolved_type)
 
   if is_type_override:
     return _handle_type_override(

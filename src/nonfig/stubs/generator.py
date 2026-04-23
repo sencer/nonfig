@@ -483,6 +483,96 @@ def _transform_to_config_type(
     return type_str
 
 
+def _transform_ast_node_override(
+  node: ast.expr, aliases: set[str], configurable_names: set[str] | None = None
+) -> ast.expr:
+  """Recursively transform an AST type node for OverridesDict."""
+  # Handle A | B (Python 3.10+ unions)
+  if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+    return ast.BinOp(
+      left=_transform_ast_node_override(node.left, aliases, configurable_names),
+      op=ast.BitOr(),
+      right=_transform_ast_node_override(node.right, aliases, configurable_names),
+    )
+
+  # Handle containers: list[T], Union[T1, T2], etc.
+  if isinstance(node, ast.Subscript):
+    # Special case: Type[T] -> Type[T] (don't transform)
+    if isinstance(node.value, ast.Name) and node.value.id in ("Type", "type"):
+      return node
+
+    # Transform the slice (the part inside [])
+    if isinstance(node.slice, ast.Tuple):
+      new_elts = [
+        _transform_ast_node_override(elt, aliases, configurable_names)
+        for elt in node.slice.elts
+      ]
+      new_slice: ast.expr = ast.Tuple(elts=new_elts, ctx=ast.Load())
+    else:
+      new_slice = _transform_ast_node_override(node.slice, aliases, configurable_names)
+
+    return ast.Subscript(
+      value=node.value,
+      slice=new_slice,
+      ctx=ast.Load(),
+    )
+
+  # Leaf type (Name or Attribute)
+  if isinstance(node, (ast.Name, ast.Attribute)):
+    type_str = ast.unparse(node)
+
+    # Strip .Type suffix
+    if type_str.endswith(".Type"):
+      type_str = type_str.removesuffix(".Type")
+      import contextlib
+
+      with contextlib.suppress(Exception):
+        new_node = ast.parse(type_str, mode="eval").body
+        if isinstance(new_node, (ast.Name, ast.Attribute)):
+          node = new_node
+
+    if _should_transform_to_config(type_str, aliases, configurable_names):
+      # Transform to type[T] | T.Config | T.ConfigDict
+      type_attr = ast.Subscript(
+        value=ast.Name(id="type", ctx=ast.Load()), slice=node, ctx=ast.Load()
+      )
+      config_attr = ast.Attribute(value=node, attr="Config", ctx=ast.Load())
+      dict_attr = ast.Attribute(value=node, attr="ConfigDict", ctx=ast.Load())
+
+      # (type[T] | T.Config) | T.ConfigDict
+      inner_union = ast.BinOp(left=type_attr, op=ast.BitOr(), right=config_attr)
+      return ast.BinOp(left=inner_union, op=ast.BitOr(), right=dict_attr)
+
+  return node
+
+
+def _transform_to_override_type(
+  type_str: str,
+  aliases: set[str] | None = None,
+  is_leaf: bool = False,
+  configurable_names: set[str] | None = None,
+) -> str:
+  """Transform a type to its override variant for OverridesDict.
+
+  Override values differ from Config values: instead of passing a .Config
+  instance, you can pass the class itself or a .Config/.ConfigDict.
+  """
+  if is_leaf:
+    return type_str
+
+  if aliases is None:
+    aliases = set()
+
+  try:
+    node = ast.parse(type_str, mode="eval").body
+    transformed = _transform_ast_node_override(node, aliases, configurable_names)
+    return ast.unparse(transformed)
+  except Exception:  # noqa: BLE001
+    if _should_transform_to_config(type_str, aliases, configurable_names):
+      return f"type[{type_str}] | {type_str}.Config | {type_str}.ConfigDict"
+    return type_str
+
+
 def _generate_config_dict(
   info: ConfigurableInfo,
   indent: int = 4,
@@ -523,6 +613,39 @@ def _generate_config_dict(
         configurable_names=configurable_names,
       )
       lines.append(f"{prefix}    {param.name}: {config_type}")
+
+  return "\n".join(lines)
+
+
+def _generate_overrides_dict(
+  info: ConfigurableInfo,
+  aliases: set[str] | None = None,
+  configurable_names: set[str] | None = None,
+) -> str:
+  """Generate an OverridesDict TypedDict for specialization via __class_getitem__.
+
+  Specialization passes either a class itself (type[T]) or a config instance —
+  so override values are typed as `type[T] | T.Config | T.ConfigDict`.
+  Primitive fields stay unchanged.
+  """
+  if aliases is None:
+    aliases = set()
+
+  lines: list[str] = []
+  lines.append("    class OverridesDict(TypedDict, total=False):")
+  lines.append(f'        """Specialization overrides for {info.name}[{{...}}]."""')
+
+  if not info.params:
+    lines.append("        pass")
+  else:
+    for param in info.params:
+      override_type = _transform_to_override_type(
+        param.type_annotation,
+        aliases,
+        is_leaf=param.is_leaf,
+        configurable_names=configurable_names,
+      )
+      lines.append(f"        {param.name}: {override_type}")
 
   return "\n".join(lines)
 
@@ -575,8 +698,14 @@ def _generate_config_class(
       )
       lines.append(f"        {param.name}: {config_type}")
 
-    # __init__ signature - transform non-primitive types to .Config
-    init_params: list[str] = []
+    # Build the two __init__ overloads:
+    # Overload 1: strict — exactly as declared (required fields required, optional have defaults)
+    # Overload 2: all-optional — same types, every param has a default of ...
+    #   This lets post-specialization calls like Foo[{...}].Config(some_param=x) pass pyright,
+    #   because pyright resolves Foo[{...}] back to type[Foo] and the strict overload would fail.
+    #   ParamSpec cannot solve this: there is no "partial ParamSpec" in Python's type system.
+    strict_params: list[str] = []
+    optional_params: list[str] = []
     for param in info.params:
       config_type = _transform_to_config_type(
         param.type_annotation,
@@ -585,10 +714,17 @@ def _generate_config_class(
         configurable_names=configurable_names,
       )
       default_str = _format_default(param.default_value)
-      init_params.append(f"{param.name}: {config_type}{default_str}")
+      strict_params.append(f"{param.name}: {config_type}{default_str}")
+      optional_params.append(f"{param.name}: {config_type} = ...")
 
-    init_sig = ", ".join(init_params)
-    lines.append(f"        def __init__(self, *, {init_sig}) -> None: ...")
+    strict_sig = ", ".join(strict_params)
+    optional_sig = ", ".join(optional_params)
+
+    lines.append("        @overload")
+    lines.append(f"        def __init__(self, *, {strict_sig}) -> None: ...")
+    lines.append("        @overload")
+    lines.append(f"        def __init__(self, *, {optional_sig}) -> None: ...")
+    lines.append("        def __init__(self, **_kwargs: Any) -> None: ...")
 
     # Add docstring to __init__ to prevent fallback to BaseModel.__init__ docstring
     if doc_section:
@@ -621,6 +757,11 @@ def _generate_class_stub(
   lines.append(
     _generate_config_dict(info, aliases=aliases, configurable_names=configurable_names)
   )
+  lines.append(
+    _generate_overrides_dict(
+      info, aliases=aliases, configurable_names=configurable_names
+    )
+  )
   lines.append(_generate_config_class(info, aliases, configurable_names))
 
   # Instance attribute declarations (for dataclasses)
@@ -650,6 +791,15 @@ def _generate_class_stub(
     lines.append(f"    def __init__(self, {init_sig}) -> None: ...")
   else:
     lines.append("    def __init__(self) -> None: ...")
+
+  # Specialization via brackets: MyClass[{"param": Override}]
+  # - OverridesDict types the dict so wrong-type overrides are caught (when the dict
+  #   is assigned to a typed variable before passing).
+  # - type[Self] return eliminates Any propagation so the result is still a typed class.
+  lines.append("    @classmethod")
+  lines.append(
+    "    def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ..."
+  )
 
   return "\n".join(lines)
 
@@ -1144,9 +1294,11 @@ def _build_import_section(
     "Literal",
     "Optional",
     "Protocol",
+    "Self",
     "TypedDict",
     "Union",
     "final",
+    "overload",
     "override",
     "runtime_checkable",
     "sealed",
@@ -1159,6 +1311,11 @@ def _build_import_section(
 
   if has_type_checking_block:
     used_typing_names.add("TYPE_CHECKING")
+
+  # @overload is emitted by the generator for Config.__init__ stubs, not in user source,
+  # so it won't appear in used_names. Add it whenever the generated content uses it.
+  if "@overload" in all_stubs:
+    used_typing_names.add("overload")
 
   if used_typing_names:
     std_imports.append(f"from typing import {', '.join(sorted(used_typing_names))}")
