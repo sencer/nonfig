@@ -76,8 +76,8 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
     "patterns",
     nargs="*",
-    default=["src"],
-    help="Files, directories, or glob patterns to process (default: src)",
+    default=["."],
+    help="Files, directories, or glob patterns to process (default: .)",
   )
   parser.add_argument(
     "--verbose",
