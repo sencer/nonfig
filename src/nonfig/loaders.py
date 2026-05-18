@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 __all__ = ["load_json", "load_toml", "load_yaml"]
+
+
+def _ensure_dict(result: Any, path: str | Path, format_name: str) -> dict[str, Any]:
+  """Validate that a config file parsed to a top-level mapping."""
+  if not isinstance(result, dict):
+    raise TypeError(
+      f"{format_name} config at {path!s} must contain a top-level object, "
+      + f"got {type(result).__name__}"
+    )
+  return cast("dict[str, Any]", result)
 
 
 def load_json(path: str | Path) -> dict[str, Any]:
@@ -19,8 +29,7 @@ def load_json(path: str | Path) -> dict[str, Any]:
     Parsed configuration dictionary.
   """
   with Path(path).open(encoding="utf-8") as f:
-    result: dict[str, Any] = json.load(f)
-    return result
+    return _ensure_dict(json.load(f), path, "JSON")
 
 
 def load_toml(path: str | Path) -> dict[str, Any]:
@@ -37,7 +46,7 @@ def load_toml(path: str | Path) -> dict[str, Any]:
   import tomllib
 
   with Path(path).open("rb") as f:
-    return tomllib.load(f)
+    return _ensure_dict(tomllib.load(f), path, "TOML")
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
@@ -62,5 +71,4 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     ) from e
 
   with Path(path).open(encoding="utf-8") as f:
-    result: dict[str, Any] = yaml.safe_load(f)
-    return result
+    return _ensure_dict(yaml.safe_load(f), path, "YAML")

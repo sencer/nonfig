@@ -16,6 +16,18 @@ from nonfig.models import (
   ConfigValidationError,
   MakeableModel,
 )
+from nonfig.search import (
+  LogScale,
+  LogScaleSpec,
+  Powers,
+  PowersSpec,
+  SearchParam,
+  Suggested,
+  SuggestedMetadata,
+  default_search_space,
+  flatten_config,
+  unflatten_config,
+)
 from nonfig.typedefs import DEFAULT, Hyper, Leaf, Overrides
 
 # Note: Configurable is a type-only Protocol for static analysis.
@@ -32,6 +44,8 @@ __all__ = [
   "Hyper",
   "Le",
   "Leaf",
+  "LogScale",
+  "LogScaleSpec",
   "Lt",
   "MakeableModel",
   "MaxLen",
@@ -39,11 +53,19 @@ __all__ = [
   "MultipleOf",
   "Overrides",
   "Pattern",
+  "Powers",
+  "PowersSpec",
+  "SearchParam",
+  "Suggested",
+  "SuggestedMetadata",
   "__version__",
   "configurable",
+  "default_search_space",
+  "flatten_config",
   "load_json",
   "load_toml",
   "load_yaml",
   "run_cli",
+  "unflatten_config",
   "wrap_external",
 ]

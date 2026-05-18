@@ -6,6 +6,8 @@ they are not accidentally removed in future refactoring.
 
 from __future__ import annotations
 
+import dataclasses
+
 from pydantic import Field
 import pytest
 
@@ -52,6 +54,11 @@ class TestFieldInfoPreservation:
     field_info = func_mixed.Config.model_fields["x"]
     assert field_info.description == "Value between 0 and 100"
 
+    assert func_mixed.Config().x == 50
+
+    with pytest.raises(ValueError):
+      func_mixed.Config(x=-1)
+
   def test_class_field_description_preserved(self) -> None:
     """FieldInfo should also work for class parameters."""
 
@@ -65,6 +72,55 @@ class TestFieldInfoPreservation:
 
     field_info = MyClass.Config.model_fields["value"]
     assert field_info.description == "A float value"
+
+    assert MyClass.Config().value == pytest.approx(1.0)
+
+  def test_class_field_with_constraints_description_and_default(self) -> None:
+    """FieldInfo should preserve class defaults and constraints."""
+
+    @configurable
+    class MyClass:
+      def __init__(
+        self,
+        value: Hyper[int, Ge[1], Field(description="A positive value")] = 3,
+      ) -> None:
+        self.value = value
+
+    field_info = MyClass.Config.model_fields["value"]
+    assert field_info.description == "A positive value"
+    assert MyClass.Config().value == 3
+
+    with pytest.raises(ValueError):
+      MyClass.Config(value=0)
+
+
+class TestDataclassDefaultFactory:
+  """Test that dataclass default factories keep factory semantics."""
+
+  def test_default_factory_not_called_at_decoration_time(self) -> None:
+    """Default factories should run when Config instances are created."""
+
+    calls: list[str] = []
+
+    def make_items() -> list[int]:
+      calls.append("called")
+      return []
+
+    @dataclasses.dataclass
+    class Container:
+      items: list[int] = dataclasses.field(default_factory=make_items)
+
+    configurable_container = configurable(Container)
+
+    assert calls == []
+
+    first = configurable_container.Config()
+    second = configurable_container.Config()
+
+    assert calls == ["called", "called"]
+    assert first.items == []
+    assert second.items == []
+    assert first.items is not second.items
 
 
 class TestConfigNaming:

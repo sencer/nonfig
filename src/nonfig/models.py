@@ -214,9 +214,8 @@ def is_nested_type(value: Any) -> bool:
 
   # Handle classes (for default values that might be the class itself)
   if isinstance(value, type):
-    # If it's a dynamic 'Specialized' class, we want to instantiate it
-    if getattr(value, "__nonfig_specialized__", False) and hasattr(value, "Config"):
-      return True
+    if getattr(value, "__nonfig_specialized__", False):
+      return False
 
     try:
       # Use cast to Any to avoid "type[Unknown]" issues in basedpyright
@@ -250,12 +249,10 @@ def _needs_transform(item: Any) -> bool:
   if isinstance(item, MakeableModel | DefaultSentinel | BoundFunction):
     return True
 
-  # Handle configurable functions (not classes) as literals
+  # Handle configurable functions (not classes) as literals.
+  # Classes, including dynamic specialized classes, stay as type values.
   if callable(item) and hasattr(item, "Config"):
-    # If it's a class, only handle if it's a dynamic 'Specialized' class
-    if isinstance(item, type):
-      return getattr(item, "__nonfig_specialized__", False)
-    return True
+    return not isinstance(item, type)
 
   return isinstance(item, list | dict | tuple | set | frozenset)
 

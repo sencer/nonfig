@@ -1,0 +1,143 @@
+"""Tests for search-space and flattening helpers."""
+
+from __future__ import annotations
+
+import pytest
+
+from nonfig import (
+  DEFAULT,
+  Ge,
+  Gt,
+  Hyper,
+  Le,
+  LogScale,
+  LogScaleSpec,
+  Lt,
+  MultipleOf,
+  Powers,
+  Suggested,
+  configurable,
+  default_search_space,
+  flatten_config,
+  unflatten_config,
+)
+
+
+@configurable
+class SearchOptimizer:
+  def __init__(
+    self,
+    lr: Hyper[float, Ge[0.0], Le[1.0], Suggested[0.001, 0.01]] = 0.01,
+  ) -> None:
+    self.lr = lr
+
+
+@configurable
+class SearchTrainer:
+  def __init__(
+    self,
+    optimizer: SearchOptimizer = DEFAULT,
+    batch_size: Hyper[int, Ge[16], Le[256], Suggested[32, 64, 128]] = 64,
+  ) -> None:
+    self.optimizer = optimizer
+    self.batch_size = batch_size
+
+
+@configurable
+class SearchModel:
+  def __init__(self, width: Hyper[int, Ge[1], Le[10]] = 4) -> None:
+    self.width = width
+
+
+@configurable
+class SearchSuggestedBoundsModel:
+  def __init__(
+    self,
+    x: Hyper[int, Ge[0], Suggested[Lt[100], MultipleOf[5]]] = 10,
+  ) -> None:
+    self.x = x
+
+
+@configurable
+class SearchExponentialModel:
+  def __init__(
+    self,
+    learning_rate: Hyper[
+      float,
+      Gt[0.0],
+      Suggested[LogScale, LogScale[2], Powers[10, -5, -2]],
+    ] = 1e-3,
+  ) -> None:
+    self.learning_rate = learning_rate
+
+
+def test_flatten_and_unflatten_nested_dict() -> None:
+  data = {"a": {"b": 1, "c": {"d": 2}}, "name": "x"}
+
+  flat = flatten_config(data)
+
+  assert flat == {"a__b": 1, "a__c__d": 2, "name": "x"}
+  assert unflatten_config(flat) == data
+
+
+def test_flatten_and_unflatten_lists() -> None:
+  data = {"items": [{"x": 1}, {"x": 2}]}
+
+  flat = flatten_config(data)
+
+  assert flat == {"items__0__x": 1, "items__1__x": 2}
+  assert unflatten_config(flat) == data
+
+
+def test_flatten_config_model() -> None:
+  config = SearchTrainer.Config()
+
+  assert flatten_config(config) == {"optimizer__lr": 0.01, "batch_size": 64}
+
+
+def test_default_search_space_with_nested_config() -> None:
+  space = default_search_space(SearchTrainer.Config())
+
+  assert set(space) == {"optimizer__lr", "batch_size"}
+  assert space["optimizer__lr"].default == pytest.approx(0.01)
+  assert space["optimizer__lr"].metadata[0].ge == pytest.approx(0.0)
+  assert space["optimizer__lr"].metadata[1].le == pytest.approx(1.0)
+  assert space["optimizer__lr"].suggested == (0.001, 0.01)
+  assert space["batch_size"].default == 64
+  assert space["batch_size"].suggested == (32, 64, 128)
+
+
+def test_default_search_space_for_config_class() -> None:
+  space = default_search_space(SearchModel.Config)
+
+  assert space["width"].default == 4
+  assert space["width"].metadata[0].ge == 1
+  assert space["width"].metadata[1].le == 10
+
+
+def test_suggested_accepts_unenforced_constraint_metadata() -> None:
+  space = default_search_space(SearchSuggestedBoundsModel.Config)
+
+  param = space["x"]
+  assert param.default == 10
+  assert param.metadata[0].ge == 0
+  assert param.suggested[0].lt == 100
+  assert param.suggested[1].multiple_of == 5
+
+  SearchSuggestedBoundsModel.Config(x=1000)
+
+  with pytest.raises(ValueError):
+    SearchSuggestedBoundsModel.Config(x=-1)
+
+
+def test_suggested_exponential_search_primitives() -> None:
+  space = default_search_space(SearchExponentialModel.Config)
+
+  param = space["learning_rate"]
+  log_scale, log_scale_base_2, powers = param.suggested
+
+  assert log_scale is LogScale
+  assert isinstance(log_scale_base_2, LogScaleSpec)
+  assert log_scale_base_2.base == 2
+  assert powers == Powers[10, -5, -2]
+  assert powers.values == pytest.approx((1e-5, 1e-4, 1e-3, 1e-2))

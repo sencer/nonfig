@@ -36,6 +36,18 @@ class TestIsNestedType:
     # Test with the decorated class type (has .Config)
     assert is_nested_type(HasConfig) is True
 
+  def test_is_nested_with_specialized_class_type(self) -> None:
+    """Specialized classes are type-level values, not recursive field values."""
+
+    @configurable
+    class Base:
+      def __init__(self, val: int = 0) -> None:
+        self.val = val
+
+    spec = Base[{"val": 10}]
+
+    assert is_nested_type(spec) is False
+
   def test_is_nested_with_plain_class_type(self) -> None:
     """Is_nested_type returns False for plain class type."""
 
@@ -153,6 +165,21 @@ class TestRecursiveMake:
     original: Mapping[str, int] = OrderedDict([("a", 1), ("b", 2)])
     result = recursive_make(original)
     assert result is original  # No transform needed
+
+  def test_recursive_make_with_specialized_class_type(self) -> None:
+    """Recursive_make leaves specialized classes as classes."""
+
+    @configurable
+    class Base:
+      def __init__(self, val: int = 0) -> None:
+        self.val = val
+
+    spec = Base[{"val": 10}]
+
+    result = recursive_make(spec)
+
+    assert result is spec
+    assert spec.Config().make().val == 10
 
 
 class TestCouldBeNestedType:

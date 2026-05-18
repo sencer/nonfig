@@ -639,6 +639,13 @@ def _handle_default_sentinel(
   )
 
 
+def _merge_field_info(base: FieldInfo, override: FieldInfo | None) -> FieldInfo:
+  """Merge user-provided Field metadata into nonfig's generated Field."""
+  if override is None:
+    return base
+  return FieldInfo.merge_field_infos(base, override)  # pyright: ignore[reportDeprecated]
+
+
 def create_field_info(  # noqa: PLR0913
   param_name: str,
   field_type: Any,
@@ -648,6 +655,7 @@ def create_field_info(  # noqa: PLR0913
   *,
   is_leaf: bool = False,
   overrides: dict[str, Any] | None = None,
+  default_factory: Callable[[], Any] | None = None,
 ) -> tuple[Any, FieldInfo]:
   """Create a Pydantic FieldInfo from extracted parameter information.
 
@@ -659,6 +667,7 @@ def create_field_info(  # noqa: PLR0913
     func_name: Optional name of the function for error reporting.
     is_leaf: If True, force the field to be a leaf (skip transformation).
     overrides: Optional dictionary of overrides to apply to the default config.
+    default_factory: Optional factory for dataclass fields with default_factory.
   """
   # Check for existing FieldInfo in constraints (e.g., Hyper[int, Field(description=...)])
   existing_field_info = next(
@@ -677,25 +686,28 @@ def create_field_info(  # noqa: PLR0913
   # Transform type for nested configs
   transformed_type = transform_type_for_nesting(field_type, is_leaf=is_leaf)
 
-  # If there's an existing FieldInfo, use it directly
+  # If there's an existing FieldInfo, merge it with nonfig's generated field
+  # instead of letting it replace defaults and resolved constraints.
   if existing_field_info is not None:
     # Remove existing FieldInfo from leftovers to avoid duplication
     leftovers = tuple(x for x in leftovers if x is not existing_field_info)
-    if leftovers:
-      transformed_type = Annotated[transformed_type, *leftovers]
-    return (transformed_type, existing_field_info)
 
   # Re-apply non-constraint metadata (e.g. jaxtyping info)
   if leftovers:
     transformed_type = Annotated[transformed_type, *leftovers]
 
   # Handle default value
+  if default_factory is not None:
+    field_info = Field(default_factory=default_factory, **constraint_kwargs)
+    return (transformed_type, _merge_field_info(field_info, existing_field_info))
+
   if default_value is inspect.Parameter.empty:
     # Required field
-    return (transformed_type, Field(..., **constraint_kwargs))
+    field_info = Field(..., **constraint_kwargs)
+    return (transformed_type, _merge_field_info(field_info, existing_field_info))
 
   if isinstance(default_value, DefaultSentinel):
-    return _handle_default_sentinel(
+    result_type, field_info = _handle_default_sentinel(
       param_name,
       field_type,
       transformed_type,
@@ -703,19 +715,23 @@ def create_field_info(  # noqa: PLR0913
       is_leaf,
       overrides=overrides,
     )
+    return (result_type, _merge_field_info(field_info, existing_field_info))
 
   # Handle configurable items or direct Config classes as defaults
   if isinstance(default_value, MakeableModel):
-    return (transformed_type, Field(default=default_value, **constraint_kwargs))
+    field_info = Field(default=default_value, **constraint_kwargs)
+    return (transformed_type, _merge_field_info(field_info, existing_field_info))
 
   # If is_leaf is True, we use the default_value as-is and skip magic config instantiation
   config_cls = None if is_leaf else _get_config_class(default_value)
 
   if config_cls is not None:
     default_config = _instantiate_default_config(config_cls, param_name)
-    return (transformed_type, Field(default=default_config, **constraint_kwargs))
+    field_info = Field(default=default_config, **constraint_kwargs)
+    return (transformed_type, _merge_field_info(field_info, existing_field_info))
 
-  return (transformed_type, Field(default=default_value, **constraint_kwargs))
+  field_info = Field(default=default_value, **constraint_kwargs)
+  return (transformed_type, _merge_field_info(field_info, existing_field_info))
 
 
 @functools.lru_cache(maxsize=256)
@@ -795,11 +811,13 @@ def _extract_dataclass_params(
     # Determine default value
     if field.default is not dataclasses.MISSING:
       default = field.default
+      default_factory = None
     elif field.default_factory is not dataclasses.MISSING:
-      # Use factory result as default
-      default = field.default_factory()
+      default = inspect.Parameter.empty
+      default_factory = field.default_factory
     else:
       default = inspect.Parameter.empty
+      default_factory = None
 
     params[field.name] = create_field_info(
       field.name,
@@ -809,6 +827,7 @@ def _extract_dataclass_params(
       class_name,
       is_leaf=is_leaf,
       overrides=overrides,
+      default_factory=default_factory,
     )
 
   return params

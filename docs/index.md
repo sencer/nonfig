@@ -128,6 +128,61 @@ class Network:
 
 **Available constraints:** `Ge` (>=), `Gt` (>), `Le` (≤), `Lt` (<), `MinLen`, `MaxLen`, `MultipleOf`, `Pattern`.
 
+### Suggested Search Metadata
+
+`Suggested[...]` marks search-space metadata without making it part of Config
+validation. Use it when runtime validation should stay broad, but search tooling
+needs practical ranges, steps, seeds, or sampling hints.
+
+```python
+from nonfig import configurable, Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
+
+
+@configurable
+class Model:
+  def __init__(
+    self,
+    x: Hyper[int, Ge[0], Suggested[Lt[100], MultipleOf[5]]] = 10,
+    learning_rate: Hyper[float, Gt[0], Suggested[LogScale, Powers[10, -5, -2]]] = 1e-3,
+  ):
+    self.x = x
+    self.learning_rate = learning_rate
+```
+
+In this example:
+- `Ge[0]` and `Gt[0]` are enforced by `Model.Config`.
+- `Lt[100]`, `MultipleOf[5]`, `LogScale`, and `Powers[...]` are only metadata for
+  consumers such as grid search, Optuna adapters, or config UIs.
+
+```python
+from nonfig import default_search_space
+
+space = default_search_space(Model.Config)
+param = space["learning_rate"]
+
+assert param.metadata[0].gt == 0
+assert param.suggested[0] is LogScale
+assert param.suggested[1].values == (1e-5, 1e-4, 1e-3, 1e-2)
+```
+
+Use `LogScale[2]` to carry a preferred base. Bare `LogScale` means log-scale
+sampling with no specific base preference.
+
+### Flattened Configs
+
+`flatten_config` and `unflatten_config` convert nested config dictionaries or
+Config models to and from flat keys. The default separator is `__`.
+
+```python
+from nonfig import flatten_config, unflatten_config
+
+flat = flatten_config({"optimizer": {"lr": 0.001}})
+assert flat == {"optimizer__lr": 0.001}
+
+nested = unflatten_config({"optimizer__lr": 0.001})
+assert nested == {"optimizer": {"lr": 0.001}}
+```
+
 ### Inheritance & Propagation
 
 `nonfig` supports automatic inheritance. If you inherit from a `@configurable` class, the subclass is automatically made configurable.

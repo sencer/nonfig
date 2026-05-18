@@ -165,6 +165,54 @@ class Network:
 **Available constraints:** `Ge` (>=), `Gt` (>), `Le` (<=), `Lt` (<), `MinLen`, `MaxLen`,
 `MultipleOf`, `Pattern`.
 
+### Suggested Search Metadata
+
+Use `Suggested[...]` inside `Hyper[...]` for search-space hints that should **not**
+be enforced during Config validation. This lets you keep production validation broad
+while still giving optimizers or UI tools useful defaults.
+
+```python
+from nonfig import Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
+
+
+@configurable
+class Model:
+  def __init__(
+    self,
+    # Hard validation: x must be >= 0.
+    # Search hint: try values below 100 in steps of 5.
+    x: Hyper[int, Ge[0], Suggested[Lt[100], MultipleOf[5]]] = 10,
+    # Hard validation: lr must be positive.
+    # Search hints: sample logarithmically and consider powers of 10.
+    lr: Hyper[float, Gt[0], Suggested[LogScale, Powers[10, -5, -2]]] = 1e-3,
+  ):
+    self.x = x
+    self.lr = lr
+```
+
+`default_search_space(Model.Config)` returns flattened `SearchParam` records with:
+- `metadata`: enforced `Hyper[...]` metadata such as `Ge[0]`.
+- `suggested`: non-enforced metadata wrapped by `Suggested[...]`.
+
+`Powers[10, -5, -2].values` expands to `(1e-5, 1e-4, 1e-3, 1e-2)`.
+Use `LogScale[2]` when a specific logarithm base is useful; bare `LogScale` is the
+default log-scale marker.
+
+### Flattened Configs
+
+`flatten_config` and `unflatten_config` convert nested config data to and from
+separator-based keys. The default separator is `__`.
+
+```python
+from nonfig import flatten_config, unflatten_config
+
+flat = flatten_config({"optimizer": {"lr": 0.001}})
+assert flat == {"optimizer__lr": 0.001}
+
+nested = unflatten_config({"optimizer__lr": 0.001})
+assert nested == {"optimizer": {"lr": 0.001}}
+```
+
 ---
 
 ## Features

@@ -61,6 +61,20 @@ class TestLoadJson:
     finally:
       path.unlink()
 
+  def test_load_json_rejects_non_object_top_level(self) -> None:
+    """Config loaders should reject top-level values that are not mappings."""
+    with tempfile.NamedTemporaryFile(
+      encoding="utf-8", mode="w", suffix=".json", delete=False
+    ) as f:
+      json.dump(["not", "a", "mapping"], f)
+      path = Path(f.name)
+
+    try:
+      with pytest.raises(TypeError, match="top-level object"):
+        load_json(path)
+    finally:
+      path.unlink()
+
 
 class TestLoadToml:
   """Tests for load_toml function."""
@@ -156,6 +170,25 @@ training:
         result = load_yaml(path)
         assert result["optimizer"]["lr"] == pytest.approx(0.01)
         assert result["training"]["epochs"] == 100
+      finally:
+        path.unlink()
+    except ImportError:
+      pytest.skip("PyYAML not installed")
+
+  def test_load_yaml_rejects_non_object_top_level(self) -> None:
+    """YAML configs must parse to mappings."""
+    try:
+      from nonfig import load_yaml
+
+      with tempfile.NamedTemporaryFile(
+        encoding="utf-8", mode="w", suffix=".yaml", delete=False
+      ) as f:
+        f.write("- not\n- a\n- mapping\n")
+        path = Path(f.name)
+
+      try:
+        with pytest.raises(TypeError, match="top-level object"):
+          load_yaml(path)
       finally:
         path.unlink()
     except ImportError:
