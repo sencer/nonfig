@@ -135,6 +135,8 @@ validation. Use it when runtime validation should stay broad, but search tooling
 needs practical ranges, steps, seeds, or sampling hints.
 
 ```python
+from typing import Literal
+
 from nonfig import configurable, Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
 
 
@@ -144,15 +146,18 @@ class Model:
     self,
     x: Hyper[int, Ge[0], Suggested[Lt[100], MultipleOf[5]]] = 10,
     learning_rate: Hyper[float, Gt[0], Suggested[LogScale, Powers[10, -5, -2]]] = 1e-3,
+    method: Hyper[Literal["standard", "fibonacci", "woodie"]] = "standard",
   ):
     self.x = x
     self.learning_rate = learning_rate
+    self.method = method
 ```
 
 In this example:
 - `Ge[0]` and `Gt[0]` are enforced by `Model.Config`.
 - `Lt[100]`, `MultipleOf[5]`, `LogScale`, and `Powers[...]` are only metadata for
   consumers such as grid search, Optuna adapters, or config UIs.
+- `Literal[...]` fields are reported as categorical `choices` automatically.
 
 ```python
 from nonfig import default_search_space
@@ -163,6 +168,7 @@ param = space["learning_rate"]
 assert param.metadata[0].gt == 0
 assert param.suggested[0] is LogScale
 assert param.suggested[1].values == (1e-5, 1e-4, 1e-3, 1e-2)
+assert space["method"].choices == ("standard", "fibonacci", "woodie")
 ```
 
 Use `LogScale[2]` to carry a preferred base. Bare `LogScale` means log-scale

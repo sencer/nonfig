@@ -172,6 +172,8 @@ be enforced during Config validation. This lets you keep production validation b
 while still giving optimizers or UI tools useful defaults.
 
 ```python
+from typing import Literal
+
 from nonfig import Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
 
 
@@ -185,14 +187,18 @@ class Model:
     # Hard validation: lr must be positive.
     # Search hints: sample logarithmically and consider powers of 10.
     lr: Hyper[float, Gt[0], Suggested[LogScale, Powers[10, -5, -2]]] = 1e-3,
+    # Literal domains are inferred automatically as categorical choices.
+    method: Hyper[Literal["standard", "fibonacci", "woodie"]] = "standard",
   ):
     self.x = x
     self.lr = lr
+    self.method = method
 ```
 
 `default_search_space(Model.Config)` returns flattened `SearchParam` records with:
 - `metadata`: enforced `Hyper[...]` metadata such as `Ge[0]`.
 - `suggested`: non-enforced metadata wrapped by `Suggested[...]`.
+- `choices`: finite categorical values inferred from `Literal[...]`.
 
 `Powers[10, -5, -2].values` expands to `(1e-5, 1e-4, 1e-3, 1e-2)`.
 Use `LogScale[2]` when a specific logarithm base is useful; bare `LogScale` is the

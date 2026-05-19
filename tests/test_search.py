@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 
 from nonfig import (
@@ -69,6 +71,17 @@ class SearchExponentialModel:
     ] = 1e-3,
   ) -> None:
     self.learning_rate = learning_rate
+
+
+@configurable
+class SearchCategoricalModel:
+  def __init__(
+    self,
+    method: Hyper[Literal["standard", "fibonacci", "woodie"]] = "standard",
+    mode: Literal["fast", "slow"] = "fast",
+  ) -> None:
+    self.method = method
+    self.mode = mode
 
 
 def test_flatten_and_unflatten_nested_dict() -> None:
@@ -141,3 +154,13 @@ def test_suggested_exponential_search_primitives() -> None:
   assert log_scale_base_2.base == 2
   assert powers == Powers[10, -5, -2]
   assert powers.values == pytest.approx((1e-5, 1e-4, 1e-3, 1e-2))
+
+
+def test_default_search_space_infers_literal_choices() -> None:
+  space = default_search_space(SearchCategoricalModel.Config)
+
+  assert space["method"].default == "standard"
+  assert space["method"].choices == ("standard", "fibonacci", "woodie")
+  assert space["method"].suggested == ()
+  assert space["mode"].default == "fast"
+  assert space["mode"].choices == ("fast", "slow")

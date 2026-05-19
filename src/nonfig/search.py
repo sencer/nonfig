@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args, get_origin
 
 from pydantic_core import PydanticUndefined
 
@@ -139,6 +139,7 @@ class SearchParam:
   default: Any = PydanticUndefined
   metadata: tuple[Any, ...] = ()
   suggested: tuple[Any, ...] = ()
+  choices: tuple[Any, ...] = ()
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:
@@ -235,6 +236,12 @@ def _get_default(config_or_cls: Any, field_name: str, field_default: Any) -> Any
   return field_default
 
 
+def _literal_choices(annotation: Any) -> tuple[Any, ...]:
+  if get_origin(annotation) is Literal:
+    return get_args(annotation)
+  return ()
+
+
 def _search_param_from_field(field: Any, default: Any) -> SearchParam | None:
   values: dict[str, Any] = {"annotation": field.annotation}
   if default is not PydanticUndefined:
@@ -252,6 +259,9 @@ def _search_param_from_field(field: Any, default: Any) -> SearchParam | None:
     values["metadata"] = tuple(metadata)
   if suggested:
     values["suggested"] = tuple(suggested)
+  choices = _literal_choices(field.annotation)
+  if choices:
+    values["choices"] = choices
 
   meaningful = set(values) - {"annotation", "default"}
   if not meaningful:
