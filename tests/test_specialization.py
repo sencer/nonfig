@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from nonfig import DEFAULT, Hyper, configurable
@@ -113,6 +114,34 @@ def test_collection_specialization():
   assert instance.items[0].x == 99
   assert instance.items[1].x == 1
   assert isinstance(instance.items[0], ComponentA)
+
+
+def test_mapping_specialization_with_configurable_values():
+  """Verify dict overrides specialize mapping values, not the mapping itself."""
+
+  @configurable
+  @dataclass
+  class Registry:
+    components: Mapping[str, ComponentA] = DEFAULT
+
+  spec_registry = Registry[
+    {
+      "components": {
+        "fast": ComponentA[{"x": 10}],
+        "plain": ComponentA,
+        "nested": {"x": 20},
+      }
+    }
+  ]
+
+  config = spec_registry.Config()
+  instance = config.make()
+
+  assert config.components["fast"].x == 10
+  assert config.components["plain"].x == 1
+  assert config.components["nested"].x == 20
+  assert instance.components["fast"].x == 10
+  assert isinstance(instance.components["plain"], ComponentA)
 
 
 def test_double_specialization_is_independent():

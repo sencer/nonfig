@@ -311,6 +311,59 @@ def _is_type_like(v: Any) -> bool:
   return False
 
 
+def _mapping_value_type(type_ann: Any) -> Any | None:
+  """Return the value type for a mapping annotation, if this is one."""
+  from collections.abc import Mapping
+  from typing import get_args, get_origin
+
+  from nonfig.extraction import unwrap_hyper
+
+  inner_type, _, _, _ = unwrap_hyper(type_ann)
+  origin = get_origin(inner_type)
+  if not isinstance(origin, type) or not issubclass(origin, Mapping):
+    return None
+
+  args = get_args(inner_type)
+  if len(args) != 2:
+    return Any
+  return args[1]
+
+
+def _coerce_mapping_override(
+  name: str,
+  override_val: dict[Any, Any],
+  current_type: Any,
+) -> dict[Any, Any] | None:
+  """Coerce mapping specialization values into concrete defaults.
+
+  Mapping fields use dictionaries as their value defaults, so a dict override for
+  a mapping field should not be interpreted as recursive specialization of the
+  mapping container itself. Values may still be configurable classes or nested
+  specialization dictionaries for the mapping's value type.
+  """
+  value_type = _mapping_value_type(current_type)
+  if value_type is None:
+    return None
+
+  from nonfig.extraction import _get_config_class, _instantiate_default_config
+
+  coerced: dict[Any, Any] = {}
+  for key, value in override_val.items():
+    resolved_value = value
+    if isinstance(value, dict):
+      base_value_type = _resolve_base_type(value_type)
+      if hasattr(base_value_type, "__class_getitem__"):
+        resolved_value = base_value_type[value]
+
+    config_cls = _get_config_class(resolved_value)
+    if config_cls is not None and _is_type_like(resolved_value):
+      resolved_value = _instantiate_default_config(config_cls, f"{name}[{key!r}]")
+
+    coerced[key] = resolved_value
+
+  return coerced
+
+
 def _handle_type_override(
   name: str,
   resolved_type: Any,
@@ -370,15 +423,19 @@ def _handle_param_override(
 
   # Support recursive dict specialization: {"manager": {"strategies": ...}}
   if isinstance(override_val, dict):
-    base_type = _resolve_base_type(current_type)
-    if hasattr(base_type, "__class_getitem__"):
-      resolved_type = base_type[override_val]
+    mapping_override = _coerce_mapping_override(name, override_val, current_type)
+    if mapping_override is not None:
+      resolved_type = mapping_override
     else:
-      # If it doesn't support brackets, we can't specialize it
-      raise TypeError(
-        f"Cannot specialize parameter '{name}' with a dictionary because its type "
-        + f"'{getattr(base_type, '__name__', str(base_type))}' is not configurable or does not support brackets."
-      )
+      base_type = _resolve_base_type(current_type)
+      if hasattr(base_type, "__class_getitem__"):
+        resolved_type = base_type[override_val]
+      else:
+        # If it doesn't support brackets, we can't specialize it
+        raise TypeError(
+          f"Cannot specialize parameter '{name}' with a dictionary because its type "
+          + f"'{getattr(base_type, '__name__', str(base_type))}' is not configurable or does not support brackets."
+        )
 
   # Pydantic uses PydanticUndefined for required fields
   if default is PydanticUndefined:

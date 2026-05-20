@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import pytest
@@ -43,6 +44,15 @@ class SearchTrainer:
   ) -> None:
     self.optimizer = optimizer
     self.batch_size = batch_size
+
+
+@configurable
+class SearchRegistry:
+  def __init__(
+    self,
+    optimizers: Mapping[str, SearchOptimizer] = DEFAULT,
+  ) -> None:
+    self.optimizers = optimizers
 
 
 @configurable
@@ -118,6 +128,21 @@ def test_default_search_space_with_nested_config() -> None:
   assert space["optimizer__lr"].suggested == (0.001, 0.01)
   assert space["batch_size"].default == 64
   assert space["batch_size"].suggested == (32, 64, 128)
+
+
+def test_default_search_space_walks_mapping_values() -> None:
+  cfg = SearchRegistry.Config(
+    optimizers={
+      "primary": SearchOptimizer.Config(lr=0.02),
+      "secondary": SearchOptimizer.Config(lr=0.03),
+    }
+  )
+
+  space = default_search_space(cfg)
+
+  assert set(space) == {"optimizers__primary__lr", "optimizers__secondary__lr"}
+  assert space["optimizers__primary__lr"].default == pytest.approx(0.02)
+  assert space["optimizers__secondary__lr"].metadata[1].le == pytest.approx(1.0)
 
 
 def test_default_search_space_for_config_class() -> None:

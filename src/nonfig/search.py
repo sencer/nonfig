@@ -275,6 +275,20 @@ def default_search_space(
   """Return a flattened search space for a Config class or instance."""
   result: dict[str, SearchParam] = {}
 
+  def walk_value(prefix: str, value: Any) -> None:
+    if isinstance(value, MakeableModel):
+      walk(prefix, value)
+      return
+
+    if isinstance(value, dict):
+      for key, item in value.items():
+        walk_value(f"{prefix}{sep}{key}", item)
+      return
+
+    if isinstance(value, list | tuple):
+      for index, item in enumerate(cast("list[Any] | tuple[Any, ...]", value)):
+        walk_value(f"{prefix}{sep}{index}", item)
+
   def walk(prefix: str, obj: MakeableModel[Any] | type[MakeableModel[Any]]) -> None:
     obj_cls = obj if isinstance(obj, type) else type(obj)
     for name, field in obj_cls.model_fields.items():
@@ -285,10 +299,8 @@ def default_search_space(
         walk(path, default)
         continue
 
-      if isinstance(default, list | tuple):
-        for index, item in enumerate(cast("list[Any] | tuple[Any, ...]", default)):
-          if isinstance(item, MakeableModel):
-            walk(f"{path}{sep}{index}", item)
+      if isinstance(default, dict | list | tuple):
+        walk_value(path, default)
 
       param = _search_param_from_field(field, default)
       if param is not None:
