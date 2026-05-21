@@ -10,7 +10,7 @@ and functions.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import inspect
 import threading
 from typing import (
@@ -331,7 +331,7 @@ def _mapping_value_type(type_ann: Any) -> Any | None:
 
 def _coerce_mapping_override(
   name: str,
-  override_val: dict[Any, Any],
+  override_val: Mapping[Any, Any],
   current_type: Any,
 ) -> dict[Any, Any] | None:
   """Coerce mapping specialization values into concrete defaults.
@@ -423,7 +423,9 @@ def _handle_param_override(
 
   # Support recursive dict specialization: {"manager": {"strategies": ...}}
   if isinstance(override_val, dict):
-    mapping_override = _coerce_mapping_override(name, override_val, current_type)
+    mapping_override = _coerce_mapping_override(
+      name, cast("Mapping[Any, Any]", override_val), current_type
+    )
     if mapping_override is not None:
       resolved_type = mapping_override
     else:

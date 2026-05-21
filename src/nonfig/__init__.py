@@ -7,6 +7,7 @@ Key exports: ``configurable``, ``wrap_external``, ``Hyper``, ``Leaf``,
 
 __version__ = "0.1.2"
 
+from nonfig import script
 from nonfig.cli.runner import run_cli
 from nonfig.constraints import Ge, Gt, Le, Lt, MaxLen, MinLen, MultipleOf, Pattern
 from nonfig.generation import configurable, wrap_external
@@ -66,6 +67,7 @@ __all__ = [
   "load_toml",
   "load_yaml",
   "run_cli",
+  "script",
   "unflatten_config",
   "wrap_external",
 ]

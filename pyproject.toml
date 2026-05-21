@@ -37,6 +37,7 @@ dev = [
 yaml = ["pyyaml>=6.0"]
 
 [project.scripts]
+nonfig = "nonfig.cli.script:main"
 nonfig-stubgen = "nonfig.cli.generate_stubs:main"
 
 [tool.setuptools.packages.find]
