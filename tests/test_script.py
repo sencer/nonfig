@@ -169,6 +169,31 @@ def test_script_run_argv_help_config_writes_description(
   assert "static.label [str] = 'default'" in output
 
 
+def test_describe_config_lists_repeated_nested_config_classes() -> None:
+  from dataclasses import dataclass
+
+  from nonfig import configurable
+
+  @configurable
+  @dataclass(frozen=True)
+  class SharedConfig:
+    value: int = 1
+
+  first_default = SharedConfig.Config()
+  second_default = SharedConfig.Config()
+
+  def main(
+    first=first_default,
+    second=second_default,
+  ) -> None:
+    pass
+
+  output = script.describe_config(script.run(main))
+
+  assert "first.value [int] = 1" in output
+  assert "second.value [int] = 1" in output
+
+
 def test_script_cli_run_applies_nested_overrides_and_quoted_strings(
   tmp_path: Path,
 ) -> None:

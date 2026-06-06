@@ -5,20 +5,21 @@
 
 **Automatic Pydantic config generation from class and function signatures.**
 
-Turn any class into a configurable, serializable, validated component—just add
-`@configurable` and mark tunable parameters with `Hyper[T]`. This simplifies the
-creation of reproducible machine learning experiments and configurable applications by
-reducing boilerplate and enforcing type safety and validation at definition time.
+`nonfig` turns classes and selected function parameters into configurable,
+serializable, validated Pydantic models. It is designed for code-first experiment
+configuration: define normal Python components, mark tunable function parameters
+with `Hyper[T]`, compose nested configs with `DEFAULT`, and generate stubs when
+IDEs need help with dynamic classes.
 
 ## Quick Example
 
 ```python
-from nonfig import configurable, DEFAULT, Leaf
+from nonfig import DEFAULT, Ge, Hyper, configurable
 
 
 @configurable
 class Optimizer:
-  def __init__(self, lr: float = 0.01, momentum: float = 0.9):
+  def __init__(self, lr: Hyper[float, Ge[0]] = 0.01, momentum: float = 0.9):
     self.lr = lr
     self.momentum = momentum
 
@@ -29,11 +30,15 @@ class Model:
     self,
     hidden_size: int = 128,
     optimizer: Optimizer = DEFAULT,
-    # Use Leaf[T] to accept an instance directly (no .Config transformation)
-    data_loader: Leaf[DataLoader] = DEFAULT,  # any user-defined class
   ):
     self.hidden_size = hidden_size
     self.optimizer = optimizer
+
+
+config = Model.Config(hidden_size=256, optimizer={"lr": 0.001})
+model = config.make()
+
+assert isinstance(model.optimizer, Optimizer)
 ```
 
 ## Installation
@@ -90,7 +95,7 @@ Model = configurable(Model)  # Full autocomplete!
 For functions, use `Hyper[T]` to mark configurable parameters:
 
 ```python
-from nonfig import configurable, Hyper, Ge, Gt
+from nonfig import Ge, Gt, Hyper, configurable
 
 
 @configurable
@@ -113,7 +118,7 @@ result = trainer(data=[1.0, 2.0, 3.0])
 The `Hyper[T]` annotation attaches validation constraints:
 
 ```python
-from nonfig import configurable, Hyper, Ge, Le, Gt, MinLen, Pattern
+from nonfig import Ge, Gt, Hyper, Le, MinLen, Pattern, configurable
 
 
 @configurable
@@ -126,7 +131,7 @@ class Network:
   ): ...
 ```
 
-**Available constraints:** `Ge` (>=), `Gt` (>), `Le` (≤), `Lt` (<), `MinLen`, `MaxLen`, `MultipleOf`, `Pattern`.
+**Available constraints:** `Ge` (>=), `Gt` (>), `Le` (<=), `Lt` (<), `MinLen`, `MaxLen`, `MultipleOf`, `Pattern`.
 
 ### Suggested Search Metadata
 
@@ -137,7 +142,17 @@ needs practical ranges, steps, seeds, or sampling hints.
 ```python
 from typing import Literal
 
-from nonfig import configurable, Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
+from nonfig import (
+  Ge,
+  Gt,
+  Hyper,
+  LogScale,
+  Lt,
+  MultipleOf,
+  Powers,
+  Suggested,
+  configurable,
+)
 
 
 @configurable
@@ -206,7 +221,7 @@ class Base:
     self.x = x
 
 
-# ✅ Sub accepts **kwargs, so it inherits 'x' from Base
+# Sub accepts **kwargs, so it inherits 'x' from Base
 class Sub(Base):
   def __init__(self, y: int = 2, **kwargs):
     super().__init__(**kwargs)
@@ -366,7 +381,7 @@ You can provide type overrides when wrapping external components to add `Hyper`
 constraints or specify nested configurations:
 
 ```python
-AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt(0)]})
+AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt[0]]})
 ```
 
 ### Selective vs. Greedy Configuration
@@ -438,12 +453,12 @@ def scale_tensor(
 Always place `@configurable` as the **outermost** decorator for functions. This ensures that the configuration logic wraps the fully-decorated function (including type checks).
 
 ```python
-# ✅ Correct: configurable is outer
+# Correct: configurable is outer
 @configurable
 @jaxtyped(typechecker=beartype)
 def func(...): ...
 
-# ❌ Incorrect: jaxtyped is outer (bypasses type checking in .make())
+# Incorrect: jaxtyped is outer (bypasses type checking in .make())
 @jaxtyped(typechecker=beartype)
 @configurable
 def func(...): ...
@@ -547,24 +562,24 @@ Model.Config.model_validate_json(json_string)
 
 | Pattern | Typical Latency* | Notes |
 | :--- | :--- | :--- |
-| **Raw Instantiation** | ~0.15µs | Baseline Python class |
-| **Direct Call** | ~0.09µs | Zero overhead on decorated function |
-| **`Config.make()`** | ~0.17µs | Cached factory call (Function) |
-| **`Config.make()`** | ~0.29µs | Cached factory call (Class) |
-| **Reused `make()`** | ~0.17µs | Hot path: repeatedly calling make() |
-| **Full lifecycle** | ~1.85µs | `Config(...).make()` |
+| **Raw Instantiation** | ~0.15us | Baseline Python class |
+| **Direct Call** | ~0.09us | Zero overhead on decorated function |
+| **`Config.make()`** | ~0.17us | Cached factory call (Function) |
+| **`Config.make()`** | ~0.29us | Cached factory call (Class) |
+| **Reused `make()`** | ~0.17us | Hot path: repeatedly calling make() |
+| **Full lifecycle** | ~1.85us | `Config(...).make()` |
 
 *Measured on Python 3.12.11, Linux x86_64, AMD EPYC 7B12, 94GB RAM.*
 
 ### High-Performance Usage
 
-Since `Config.make()` adds a small overhead (~1µs) per call, it is best practice to:
+Since `Config.make()` adds a small overhead (~1us) per call, it is best practice to:
 
 1.  **Configure High-Level Components:** Apply `@configurable` to top-level classes (e.g., `Optimizer`, `Model`, `Pipeline`) rather than low-level utility functions called in tight loops (e.g., `activation_fn`).
 2.  **Make Once, Run Many:** Instantiate your configuration *outside* your main loop.
 
 ```python
-# ✅ BEST PRACTICE: Make once at the top level
+# Best practice: make once at the top level
 fn = train.Config(epochs=100).make()
 
 # Then call the optimized bound function repeatedly
@@ -577,7 +592,7 @@ for batch in data:
 Place hyperparameters after `*` to make them keyword-only to avoid argument conflicts:
 
 ```python
-# ✅ Recommended
+# Recommended
 @configurable
 def train(data, *, epochs: Hyper[int] = 10, lr: Hyper[float] = 0.01): ...
 ```
@@ -599,10 +614,10 @@ When using `Config.make()` on a function, the returned callable (a `BoundFunctio
 # Create function with baked-in params
 fn = train.Config(epochs=50).make()
 
-# ❌ This fails:
+# This fails:
 fn(data, epochs=100)
 
-# ✅ Instead, create a new config:
+# Instead, create a new config:
 fn = train.Config(epochs=100).make()
 fn(data)
 ```
@@ -665,4 +680,4 @@ MIT License
 
 ---
 
-**nonfig** — Configuration should be effortless.
+**nonfig** - Configuration should be effortless.

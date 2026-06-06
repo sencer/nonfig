@@ -184,6 +184,38 @@ def test_generate_function_stub():
   assert "def __new__(cls, data: list, window: int = ...) -> float: ..." in code
 
 
+def test_generate_function_stub_with_no_call_parameters():
+  info = ConfigurableInfo(
+    name="my_func",
+    is_class=False,
+    params=[HyperParam("window", "int", "10")],
+    call_params=[],
+    return_type="float",
+  )
+
+  code = _generate_function_stub(info, set(), configurable_names=set())
+
+  assert "def __call__(self) -> float: ..." in code
+  assert "def __new__(cls, window: int = ...) -> float: ..." in code
+  assert "def __call__(self, )" not in code
+  assert "def __new__(cls, )" not in code
+
+
+def test_generate_function_stub_with_no_parameters():
+  info = ConfigurableInfo(
+    name="my_func",
+    is_class=False,
+    params=[],
+    call_params=[],
+    return_type="float",
+  )
+
+  code = _generate_function_stub(info, set(), configurable_names=set())
+
+  assert "def __call__(self) -> float: ..." in code
+  assert "def __new__(cls) -> float: ..." in code
+
+
 def test_generate_function_stub_properties_readonly():
   """Test that hyperparameters in bound function stub are read-only properties."""
   info = ConfigurableInfo(

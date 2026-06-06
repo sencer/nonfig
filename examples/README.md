@@ -1,6 +1,8 @@
 # nonfig Examples
 
-This directory contains example code demonstrating various features of nonfig.
+This directory contains small, runnable examples for the main `nonfig` workflows:
+class composition, function hyperparameters, nested function dependencies,
+serialization, and generated type stubs.
 
 ## Usage
 
@@ -8,7 +10,7 @@ This directory contains example code demonstrating various features of nonfig.
    ```bash
    # Make sure nonfig is installed
    cd /path/to/nonfig
-   uv add -e .
+   uv pip install -e .
    ```
 
 2. **Run the ML pipeline example**:
@@ -21,7 +23,7 @@ This directory contains example code demonstrating various features of nonfig.
 ### ml_pipeline.py
 
 A complete machine learning training pipeline demonstrating:
-- Nested configurations (Model → Optimizer)
+- Nested configurations (Model -> Optimizer)
 - Data preprocessing with hyperparameters
 - Configuration serialization for experiment tracking
 - Hyperparameter search
@@ -34,11 +36,25 @@ Demonstrates nesting configurable functions using the unified pattern:
 - Override nested function parameters via Config
 - Serialization of nested function configs
 
+### required_params_example.py
+
+Shows how required `Hyper[...]` parameters are represented in generated Config
+classes and `.pyi` stubs.
+
+### demo_*.py
+
+Short focused examples for public functions, constants, callable imports, and
+local type aliases. The matching `.pyi` files show the expected output from:
+
+```bash
+nonfig-stubgen examples/
+```
+
 ## Adding More Examples
 
 When adding new examples:
 1. Use clear, self-contained code
 2. Add docstrings explaining what's demonstrated
 3. Include type hints
-4. Show both basic and advanced usage
+4. Show the matching CLI or stub-generation command when relevant
 5. Update this README

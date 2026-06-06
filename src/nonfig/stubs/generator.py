@@ -236,6 +236,13 @@ def _format_default(default_value: str | None) -> str:
   return " = ..."
 
 
+def _format_signature_params(first_param: str, params: list[str]) -> str:
+  """Format a method signature prefix plus optional generated parameters."""
+  if not params:
+    return first_param
+  return f"{first_param}, {', '.join(params)}"
+
+
 # Primitive types that should NOT be transformed to .Config
 _PRIMITIVE_TYPES = frozenset({
   "int",
@@ -830,8 +837,8 @@ def _generate_function_stub(
       call_params.append(f"{name}: {type_ann} = ...")
     else:
       call_params.append(f"{name}: {type_ann}")
-  call_sig = ", ".join(call_params)
-  lines.append(f"    def __call__(self, {call_sig}) -> {info.return_type}: ...")
+  call_sig = _format_signature_params("self", call_params)
+  lines.append(f"    def __call__({call_sig}) -> {info.return_type}: ...")
 
   lines.append("")
 
@@ -939,8 +946,8 @@ def _generate_function_stub(
     default_str = _format_default(param.default_value)
     all_params.append(f"{param.name}: {config_type}{default_str}")
 
-  all_call_sig = ", ".join(all_params)
-  lines.append(f"    def __new__(cls, {all_call_sig}) -> {info.return_type}: ...")
+  new_sig = _format_signature_params("cls", all_params)
+  lines.append(f"    def __new__({new_sig}) -> {info.return_type}: ...")
 
   return "\n".join(lines)
 

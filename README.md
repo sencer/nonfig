@@ -5,19 +5,20 @@
 
 **Automatic Pydantic config generation from class and function signatures.**
 
-`nonfig` turns any class or function into a configurable, serializable, and validated
-component. By generating Pydantic models directly from your code's signatures, it
-eliminates boilerplate while enforcing type safety and validation.
+`nonfig` turns Python classes and selected function parameters into configurable,
+serializable, validated Pydantic models. It keeps configuration code-first:
+compose components with `DEFAULT`, mark tunable values with `Hyper[T]`, inspect
+search spaces, run scripts from editable JSON, and generate stubs for IDEs.
 
 ## Quick Example
 
 ```python
-from nonfig import configurable, DEFAULT, Hyper, Ge
+from nonfig import DEFAULT, Ge, Hyper, configurable
 
 
 @configurable
 class Optimizer:
-  def __init__(self, lr: Hyper[float, Ge(0)] = 0.01, momentum: float = 0.9):
+  def __init__(self, lr: Hyper[float, Ge[0]] = 0.01, momentum: float = 0.9):
     self.lr = lr
     self.momentum = momentum
 
@@ -76,14 +77,14 @@ with `Hyper[T]`, `DEFAULT`, or a Config object. Other parameters are treated as
 "runtime arguments" that must be passed when calling the configured function.
 
 ```python
-from nonfig import configurable, Hyper, Gt
+from nonfig import Gt, Hyper, configurable
 
 
 @configurable
 def train(
   dataset,  # Runtime argument (not in Config)
   *,
-  epochs: Hyper[int, Gt(0)] = 10,  # Hyperparameter
+  epochs: Hyper[int, Gt[0]] = 10,  # Hyperparameter
   lr: Hyper[float] = 0.01,  # Hyperparameter
 ):
   print(f"Training for {epochs} epochs with lr={lr}")
@@ -149,16 +150,16 @@ Use `Hyper[T, ...]` to attach Pydantic-style constraints to your parameters. The
 are enforced whenever a `.Config` is created.
 
 ```python
-from nonfig import configurable, Hyper, Ge, Le, Gt, MinLen, Pattern
+from nonfig import Ge, Gt, Hyper, Le, MinLen, Pattern, configurable
 
 
 @configurable
 class Network:
   def __init__(
     self,
-    lr: Hyper[float, Gt(0)] = 0.01,
-    dropout: Hyper[float, Ge(0), Le(1)] = 0.5,
-    name: Hyper[str, MinLen(3), Pattern(r"^[A-Z]")] = "Net",
+    lr: Hyper[float, Gt[0]] = 0.01,
+    dropout: Hyper[float, Ge[0], Le[1]] = 0.5,
+    name: Hyper[str, MinLen[3], Pattern[r"^[A-Z]"]] = "Net",
   ): ...
 ```
 
@@ -174,7 +175,7 @@ while still giving optimizers or UI tools useful defaults.
 ```python
 from typing import Literal
 
-from nonfig import Hyper, Ge, Gt, Lt, LogScale, MultipleOf, Powers, Suggested
+from nonfig import Ge, Gt, Hyper, LogScale, Lt, MultipleOf, Powers, Suggested
 
 
 @configurable
@@ -284,9 +285,9 @@ parameter in the signature.
 
 ```python
 from torch.optim import Adam
-from nonfig import wrap_external
+from nonfig import DEFAULT, Gt, Hyper, configurable, wrap_external
 
-AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt(0)]})
+AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt[0]]})
 
 
 @configurable
@@ -311,6 +312,7 @@ class Pipeline:
 
   def __init__(self, prep: preprocessor.Type = DEFAULT):
     self.prep = prep
+```
 
 
 ### Overriding Nested Defaults
@@ -328,12 +330,13 @@ class Strategy:
   def __init__(
     self,
     # Sets default window to 100 specifically for the long MA
-    long_ma: Overrides[moving_average.Type, "window": 100] = DEFAULT,
+    long_ma: Overrides[moving_average.Type, "window":100] = DEFAULT,
     # Sets default window to 3 specifically for the short MA
-    short_ma: Overrides[moving_average.Type, "window": 3] = DEFAULT,
+    short_ma: Overrides[moving_average.Type, "window":3] = DEFAULT,
   ):
     self.long_ma = long_ma
     self.short_ma = short_ma
+```
 
 
 You can also provide a full dictionary of overrides directly:
@@ -456,9 +459,9 @@ factory that is 70-80% faster than a standard Pydantic `model_validate`.
 
 | Pattern | Latency | Note |
 | :--- | :--- | :--- |
-| Raw `Class()` | ~0.15µs | Baseline |
-| `Config.make()` (Class) | ~0.29µs | Reused config instance |
-| `Config(...).make()` | ~1.85µs | Full lifecycle |
+| Raw `Class()` | ~0.15us | Baseline |
+| `Config.make()` (Class) | ~0.29us | Reused config instance |
+| `Config(...).make()` | ~1.85us | Full lifecycle |
 
 **Best Practice:** Call `.make()` once outside your training loop.
 

@@ -175,32 +175,35 @@ def _describe_model(
   config: MakeableModel[Any],
   *,
   prefix: str = "",
-  visited: set[type[Any]] | None = None,
+  active: set[type[Any]] | None = None,
 ) -> list[str]:
-  if visited is None:
-    visited = set()
+  if active is None:
+    active = set()
 
   config_cls = type(config)
-  if config_cls in visited:
+  if config_cls in active:
     return []
-  visited.add(config_cls)
+  active.add(config_cls)
 
   lines: list[str] = []
-  for name, field_info in config_cls.model_fields.items():
-    if name.startswith("_"):
-      continue
+  try:
+    for name, field_info in config_cls.model_fields.items():
+      if name.startswith("_"):
+        continue
 
-    value = getattr(config, name)
-    path = f"{prefix}.{name}" if prefix else name
-    if isinstance(value, MakeableModel):
-      lines.append(f"{path} (nested config)")
-      lines.extend(
-        _describe_model(cast("MakeableModel[Any]", value), prefix=path, visited=visited)
-      )
-      continue
+      value = getattr(config, name)
+      path = f"{prefix}.{name}" if prefix else name
+      if isinstance(value, MakeableModel):
+        lines.append(f"{path} (nested config)")
+        lines.extend(
+          _describe_model(cast("MakeableModel[Any]", value), prefix=path, active=active)
+        )
+        continue
 
-    annotation = _annotation_name(field_info.annotation)
-    lines.append(f"{path} [{annotation}] = {value!r}")
+      annotation = _annotation_name(field_info.annotation)
+      lines.append(f"{path} [{annotation}] = {value!r}")
+  finally:
+    active.remove(config_cls)
   return lines
 
 
