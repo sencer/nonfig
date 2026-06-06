@@ -28,6 +28,11 @@ class Tree:
     self.node = node
 
 
+@configurable
+def build_node(node: Hyper[Node] = DEFAULT) -> Node:
+  return node
+
+
 def test_recursive_make_defaults() -> None:
   """Test that make() recursively instantiates defaults."""
   config = Tree.Config()
@@ -37,6 +42,36 @@ def test_recursive_make_defaults() -> None:
   assert isinstance(tree.node, Node)
   assert isinstance(tree.node.leaf, Leaf)
   assert tree.node.leaf.value == 1
+
+
+def test_generated_class_make_uses_declared_private_cache() -> None:
+  config = Tree.Config()
+  private = config.__pydantic_private__
+
+  assert private is not None
+  assert private.get("_nc_meta") is None
+
+  tree = config.make()
+
+  assert isinstance(tree.node, Node)
+  assert private["_nc_meta"][1] is True
+  assert "_make_fields" not in private
+  assert "_has_nested" not in private
+
+
+def test_generated_function_make_uses_declared_private_cache() -> None:
+  config = build_node.Config()
+  private = config.__pydantic_private__
+
+  assert private is not None
+  assert private.get("_nc_meta") is None
+
+  bound = config.make()
+
+  assert isinstance(bound.node, Node)
+  assert private["_nc_meta"][1] is True
+  assert "_make_fields" not in private
+  assert "_has_nested" not in private
 
 
 def test_recursive_make_overrides() -> None:

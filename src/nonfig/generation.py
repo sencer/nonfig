@@ -31,6 +31,7 @@ from nonfig.models import (
   BoundFunction,
   MakeableModel,
   calculate_class_make_fields,
+  is_nested_type,
   recursive_make,
 )
 
@@ -659,14 +660,8 @@ def _create_class_config[T](
 
     validators["_config_validate"] = _config_validate
 
-  # Create the model dynamically. Pydantic merges fields from __base__
-  # If config_base is MakeableModel, no fields are merged.
-  # If it is a real Config class, fields ARE merged.
-  # We want to inherit configuration (like model_config) but NOT necessarily the fields
-  # unless requested via **kwargs propagation.
-  # For now, let's revert to MakeableModel as the base to stop pollution
-  # and handle validator inheritance separately.
-
+  # Use MakeableModel directly so inherited Config fields are included only
+  # through explicit **kwargs propagation during extraction.
   config_cls = cast(
     "type[MakeableModel[T]]",
     create_model(
@@ -701,6 +696,31 @@ def _create_class_config[T](
   return config_cls
 
 
+def _cached_has_nested(
+  data: dict[str, Any],
+  private: dict[str, Any],
+  nested_names: list[str],
+) -> bool:
+  """Return whether a generated Config instance currently needs nesting work."""
+  meta = cast(
+    "tuple[list[tuple[str, bool]], bool] | None",
+    private.get("_nc_meta"),
+  )
+  if meta is not None:
+    return meta[1]
+
+  fields: list[tuple[str, bool]] = []
+  has_nested = False
+  for name in nested_names:
+    nested = is_nested_type(data.get(name))
+    if nested:
+      has_nested = True
+    fields.append((name, nested))
+
+  private["_nc_meta"] = (fields, has_nested)
+  return has_nested
+
+
 def _create_class_make_method[T](
   cls: type[T],
   is_leaf: bool = False,
@@ -722,24 +742,7 @@ def _create_class_make_method[T](
     data = self.__dict__
     # Optimize access to private storage
     private = cast("dict[str, Any]", self.__pydantic_private__)
-
-    # Calculate _has_nested lazily if not present (using _make_fields as flag)
-    if not private.get("_make_fields"):
-      has_nested = False
-      for name in nested_names:
-        # Check if the value is actually nested
-        # We access via data to avoid descriptors
-        val = data.get(name)
-        from nonfig.models import is_nested_type
-
-        if is_nested_type(val):
-          has_nested = True
-          break
-      private["_has_nested"] = has_nested
-      # Mark as done using a sentinel
-      private["_make_fields"] = [("DONE", False)]
-    else:
-      has_nested = private["_has_nested"]
+    has_nested = _cached_has_nested(data, private, nested_names)
 
     # Fast path if no nested objects found
     if not has_nested:
@@ -803,9 +806,6 @@ def _configurable_function(
           and field_info.default is not ...
           and field_info.default is not PydanticUndefined
         ):
-          # If default is a MakeableModel, we might want to expose it or its make() result?
-          # The user request implies accessing attributes like 'window', which are primitive values usually.
-          # For now, just expose the default value as is.
           setattr(func, name, field_info.default)
 
     # Return original function (monkey-patched)
@@ -882,22 +882,7 @@ def _create_function_make_method(
   def make_nested(self: MakeableModel[Any]) -> BoundFunction[Any, Any]:
     data = self.__dict__
     private = cast("dict[str, Any]", self.__pydantic_private__)
-
-    # Calculate _has_nested lazily if not present (using _make_fields as flag)
-    if not private.get("_make_fields"):
-      has_nested = False
-      for name in nested_names:
-        val = data.get(name)
-        from nonfig.models import is_nested_type
-
-        if is_nested_type(val):
-          has_nested = True
-          break
-      private["_has_nested"] = has_nested
-      # Mark as done using a sentinel
-      private["_make_fields"] = [("DONE", False)]
-    else:
-      has_nested = private["_has_nested"]
+    has_nested = _cached_has_nested(data, private, nested_names)
 
     if not has_nested:
       return BoundFunction(func, **data)

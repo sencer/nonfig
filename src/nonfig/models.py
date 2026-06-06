@@ -284,9 +284,6 @@ def recursive_make(value: Any, visited: set[int] | None = None) -> Any:
   # Handle literal configurable items (functions or objects with .Config)
   # We avoid regular classes here because some tests use classes themselves as hyperparameters.
   if not isinstance(value, MakeableModel) and hasattr(value, "Config"):
-    # We used to handle 'Specialized' dynamic classes here, but that created
-    # an inconsistency where regular classes stayed as types but specialized ones
-    # became instances. We now let them stay as types.
     return value
 
   # Make MakeableModel instances with cycle detection
