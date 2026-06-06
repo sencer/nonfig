@@ -139,6 +139,36 @@ def test_script_cli_dump(tmp_path: Path, capsys) -> None:
   assert "model" in payload["search"]
 
 
+def test_script_cli_help_config_lists_nested_fields(
+  tmp_path: Path,
+  capsys: pytest.CaptureFixture[str],
+) -> None:
+  path = tmp_path / "example_script.py"
+  _write_script(path)
+
+  script_cli.main(["help-config", str(path)])
+
+  output = capsys.readouterr().out
+  assert "Configuration for main:" in output
+  assert "static (nested config)" in output
+  assert "static.value [int] = 1" in output
+  assert "model.width [int] = 4" in output
+
+
+def test_script_run_argv_help_config_writes_description(
+  tmp_path: Path,
+  capsys: pytest.CaptureFixture[str],
+) -> None:
+  path = tmp_path / "example_script.py"
+  _write_script(path)
+
+  script.run_argv(script.load(path), ["help"])
+
+  output = capsys.readouterr().out
+  assert "Configuration for main:" in output
+  assert "static.label [str] = 'default'" in output
+
+
 def test_script_cli_run_applies_nested_overrides_and_quoted_strings(
   tmp_path: Path,
 ) -> None:
@@ -195,6 +225,35 @@ def test_parse_key_value_overrides_handles_nested_values_and_string_escape() -> 
 def test_parse_key_value_overrides_rejects_invalid_syntax() -> None:
   with pytest.raises(ValueError, match="Expected key=value override"):
     script.parse_key_value_overrides(["not-an-override"])
+
+
+@pytest.mark.parametrize("key", ["", ".x", "x.", "x..y"])
+def test_parse_key_value_overrides_rejects_empty_path_segments(key: str) -> None:
+  with pytest.raises(ValueError, match="Override key must be a dotted path"):
+    script.parse_key_value_overrides([f"{key}=1"])
+
+
+@pytest.mark.parametrize(
+  "overrides",
+  [
+    ["outer=1", "outer.inner=2"],
+    ["outer=none", "outer.inner=2"],
+    ["outer.inner=2", "outer=1"],
+  ],
+)
+def test_parse_key_value_overrides_rejects_conflicting_paths(
+  overrides: list[str],
+) -> None:
+  with pytest.raises(ValueError, match="Cannot apply override"):
+    script.parse_key_value_overrides(overrides)
+
+
+def test_parse_run_args_rejects_missing_flag_values() -> None:
+  with pytest.raises(ValueError, match="--config requires a path"):
+    script._parse_run_args(["--config"])
+
+  with pytest.raises(ValueError, match="--search-config requires a path"):
+    script._parse_run_args(["--search-config"])
 
 
 def test_search_param_from_json_branches() -> None:

@@ -2,13 +2,12 @@
 
 Key exports: ``configurable``, ``wrap_external``, ``Hyper``, ``Leaf``,
 ``DEFAULT``, constraint markers (``Ge``, ``Le``, …), config loaders
-(``load_json``, ``load_yaml``, ``load_toml``), and ``run_cli``.
+(``load_json``, ``load_yaml``, ``load_toml``), and script tooling.
 """
 
 __version__ = "0.1.2"
 
 from nonfig import script
-from nonfig.cli.runner import run_cli
 from nonfig.constraints import Ge, Gt, Le, Lt, MaxLen, MinLen, MultipleOf, Pattern
 from nonfig.generation import configurable, wrap_external
 from nonfig.loaders import load_json, load_toml, load_yaml
@@ -66,7 +65,6 @@ __all__ = [
   "load_json",
   "load_toml",
   "load_yaml",
-  "run_cli",
   "script",
   "unflatten_config",
   "wrap_external",

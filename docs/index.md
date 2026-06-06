@@ -478,12 +478,14 @@ layer = config.make()  # Returns a valid MyLayer instance
 
 ## CLI & Tooling
 
-### CLI Runner
+### Script CLI
 
-Run configurable targets with command-line overrides:
+Register a script entrypoint with `script.run(...)`, then use the `nonfig`
+command to inspect config fields, dump editable JSON, or run with dot-notation
+overrides:
 
 ```python
-from nonfig import configurable, Hyper, run_cli
+from nonfig import configurable, Hyper, script
 
 
 @configurable
@@ -492,12 +494,13 @@ def train(*, epochs: Hyper[int] = 10, lr: Hyper[float] = 0.01) -> dict:
 
 
 if __name__ == "__main__":
-  result = run_cli(train)  # Parse sys.argv
-  print(result)
+  script.run(train)
 ```
 
 ```bash
-python train.py epochs=100 lr=0.001 optimizer.momentum=0.9
+nonfig help-config train.py
+nonfig dump train.py > config.json
+nonfig run train.py epochs=100 lr=0.001 optimizer.momentum=0.9
 ```
 
 ### Config Loaders
@@ -635,7 +638,7 @@ fn(data)
 
 | Export | Description |
 |:-------|:------------|
-| `run_cli(target, args)` | Run target with CLI overrides |
+| `script.run(target, ...)` | Register a script entrypoint for the `nonfig` CLI |
 | `wrap_external(target)` | Wrap external class/function for configuration |
 | `load_json(path)` | Load dict from JSON file |
 | `load_toml(path)` | Load dict from TOML file |

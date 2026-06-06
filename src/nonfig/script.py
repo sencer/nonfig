@@ -23,6 +23,7 @@ from nonfig.search import SearchParam, default_search_space
 __all__ = [
   "ScriptSpec",
   "SearchableValue",
+  "describe_config",
   "dump_payload",
   "execute",
   "load",
@@ -114,9 +115,12 @@ def run_argv(spec: ScriptSpec, argv: Sequence[str]) -> Any:
   if command == "dump":
     sys.stdout.write(f"{json.dumps(dump_payload(spec), indent=2, sort_keys=True)}\n")
     return None
+  if command in {"help", "help-config"}:
+    sys.stdout.write(describe_config(spec))
+    return None
   if command == "run":
     return execute(spec, **_parse_run_args(rest))
-  return execute(spec, config_overrides=_parse_key_value_overrides(argv))
+  return execute(spec, config_overrides=parse_key_value_overrides(argv))
 
 
 def load(path: str | Path) -> ScriptSpec:
@@ -157,6 +161,45 @@ def dump_payload(spec: ScriptSpec) -> dict[str, Any]:
       for name in spec.searchables
     },
   }
+
+
+def describe_config(spec: ScriptSpec) -> str:
+  """Return a readable field listing for a registered script config."""
+  lines = [f"Configuration for {spec.target.__name__}:"]
+  for line in _describe_model(spec.config()):
+    lines.append(f"  {line}")
+  return "\n".join(lines) + "\n"
+
+
+def _describe_model(
+  config: MakeableModel[Any],
+  *,
+  prefix: str = "",
+  visited: set[type[Any]] | None = None,
+) -> list[str]:
+  if visited is None:
+    visited = set()
+
+  config_cls = type(config)
+  if config_cls in visited:
+    return []
+  visited.add(config_cls)
+
+  lines: list[str] = []
+  for name, field_info in config_cls.model_fields.items():
+    if name.startswith("_"):
+      continue
+
+    value = getattr(config, name)
+    path = f"{prefix}.{name}" if prefix else name
+    if isinstance(value, MakeableModel):
+      lines.append(f"{path} (nested config)")
+      lines.extend(_describe_model(value, prefix=path, visited=visited))
+      continue
+
+    annotation = _annotation_name(field_info.annotation)
+    lines.append(f"{path} [{annotation}] = {value!r}")
+  return lines
 
 
 def execute(
@@ -390,21 +433,21 @@ def _parse_run_args(args: Sequence[str]) -> dict[str, Any]:
   while index < len(args):
     arg = args[index]
     if arg == "--config":
+      if index + 1 >= len(args):
+        raise ValueError("--config requires a path")
       result["config_path"] = args[index + 1]
       index += 2
     elif arg == "--search-config":
+      if index + 1 >= len(args):
+        raise ValueError("--search-config requires a path")
       result["search_config_path"] = args[index + 1]
       index += 2
     else:
       overrides.append(arg)
       index += 1
   if overrides:
-    result["config_overrides"] = _parse_key_value_overrides(overrides)
+    result["config_overrides"] = parse_key_value_overrides(overrides)
   return result
-
-
-def _parse_key_value_overrides(args: Sequence[str]) -> dict[str, Any]:
-  return parse_key_value_overrides(args)
 
 
 def parse_key_value_overrides(args: Sequence[str]) -> dict[str, Any]:
@@ -414,15 +457,41 @@ def parse_key_value_overrides(args: Sequence[str]) -> dict[str, Any]:
     if "=" not in arg:
       raise ValueError(f"Expected key=value override, got {arg!r}")
     key, value = arg.split("=", 1)
-    _set_nested(updates, key.split("."), _parse_scalar(value))
+    parts = key.split(".")
+    if not key or any(not part for part in parts):
+      raise ValueError(f"Override key must be a dotted path, got {key!r}")
+    _set_nested(updates, parts, _parse_scalar(value), key)
   return updates
 
 
-def _set_nested(target: dict[str, Any], parts: list[str], value: Any) -> None:
-  current = target
+def _set_nested(
+  target: dict[str, Any],
+  parts: list[str],
+  value: Any,
+  path: str,
+) -> None:
+  current: dict[str, Any] = target
   for part in parts[:-1]:
-    current = current.setdefault(part, {})
-  current[parts[-1]] = value
+    if part not in current:
+      child: dict[str, Any] = {}
+      current[part] = child
+      current = child
+      continue
+
+    existing = current[part]
+    if isinstance(existing, dict):
+      current = cast("dict[str, Any]", existing)
+    else:
+      raise ValueError(
+        f"Cannot apply override {path!r}: prefix {part!r} is already a value"
+      )
+
+  leaf = parts[-1]
+  if leaf in current and isinstance(current[leaf], dict):
+    raise ValueError(
+      f"Cannot apply override {path!r}: existing value for {leaf!r} is an object"
+    )
+  current[leaf] = value
 
 
 def _parse_scalar(value: str) -> Any:

@@ -16,6 +16,11 @@ def build_parser() -> argparse.ArgumentParser:
   dump = subparsers.add_parser("dump", help="Dump script config and search space.")
   dump.add_argument("script_path")
 
+  help_config = subparsers.add_parser(
+    "help-config", help="Show script config fields and defaults."
+  )
+  help_config.add_argument("script_path")
+
   run = subparsers.add_parser("run", help="Run a nonfig script.")
   run.add_argument("script_path")
   run.add_argument("--config", default=None)
@@ -31,6 +36,10 @@ def main(argv: list[str] | None = None) -> Any:
 
   if args.command == "dump":
     print(json.dumps(script.dump_payload(spec), indent=2, sort_keys=True))
+    return None
+
+  if args.command == "help-config":
+    print(script.describe_config(spec), end="")
     return None
 
   overrides = (

@@ -402,16 +402,29 @@ is now enforced at runtime with a `TypeError`.
 
 ## Tooling & CLI
 
-### CLI Overrides (`run_cli`)
+### Script CLI
 
-Easily run your experiments with command-line overrides using dot-notation.
+Register a script entrypoint with `script.run(...)`, then use the `nonfig`
+command to dump editable config/search metadata, inspect fields, or run with
+dot-notation overrides.
 
 ```python
-from nonfig import run_cli
+from nonfig import Hyper, configurable, script
+
+
+@configurable
+def train(*, epochs: Hyper[int] = 10, lr: Hyper[float] = 0.01) -> dict:
+  return {"epochs": epochs, "lr": lr}
+
 
 if __name__ == "__main__":
-  # python train.py model.layers=5 optimizer.lr=0.001
-  result = run_cli(train)
+  script.run(train)
+```
+
+```bash
+nonfig help-config train.py
+nonfig dump train.py > config.json
+nonfig run train.py epochs=100 lr=0.001
 ```
 
 ### IDE Support (`nonfig-stubgen`)
