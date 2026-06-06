@@ -112,6 +112,35 @@ def test_flatten_and_unflatten_lists() -> None:
   assert unflatten_config(flat) == data
 
 
+def test_flatten_config_rejects_empty_separator() -> None:
+  with pytest.raises(ValueError, match="separator must not be empty"):
+    flatten_config({"a": 1}, sep="")
+
+
+def test_unflatten_config_rejects_empty_separator() -> None:
+  with pytest.raises(ValueError, match="separator must not be empty"):
+    unflatten_config({"a": 1}, sep="")
+
+
+@pytest.mark.parametrize(
+  "flat",
+  [
+    {"a": 1, "a__b": 2},
+    {"a__b": 2, "a": 1},
+    {"items__0": 1, "items__0__x": 2},
+    {"items__0__x": 2, "items__0": 1},
+    {"items__0": None, "items__0__x": 2},
+    {"a": [], "a__0": 1},
+    {"a": {}, "a__b": 1},
+  ],
+)
+def test_unflatten_config_rejects_conflicting_paths(
+  flat: dict[str, object],
+) -> None:
+  with pytest.raises(ValueError, match="prefix already contains"):
+    unflatten_config(flat)
+
+
 def test_flatten_config_model() -> None:
   config = SearchTrainer.Config()
 

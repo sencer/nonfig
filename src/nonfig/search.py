@@ -160,6 +160,9 @@ def flatten_config(
   Example:
     ``{"a": {"b": 1}}`` becomes ``{"a__b": 1}``.
   """
+  if not sep:
+    raise ValueError("Flatten separator must not be empty")
+
   result: dict[str, Any] = {}
 
   def walk(prefix: str, item: Any) -> None:
@@ -185,14 +188,26 @@ def _new_container(next_part: str) -> list[Any] | dict[str, Any]:
   return [] if next_part.isdigit() else {}
 
 
+def _raise_path_conflict(path: str, existing: Any) -> None:
+  raise ValueError(
+    f"Cannot expand flattened config key {path!r}: a prefix already contains "
+    + f"a {type(existing).__name__} value"
+  )
+
+
 def _set_path(
-  container: list[Any] | dict[str, Any], parts: list[str], value: Any
+  container: list[Any] | dict[str, Any],
+  parts: list[str],
+  value: Any,
+  path: str,
+  assigned_paths: set[tuple[str, ...]],
 ) -> None:
   current: list[Any] | dict[str, Any] = container
 
   for index, part in enumerate(parts):
     is_last = index == len(parts) - 1
     next_part = "" if is_last else parts[index + 1]
+    current_path = tuple(parts[: index + 1])
 
     if isinstance(current, list):
       if not part.isdigit():
@@ -201,32 +216,51 @@ def _set_path(
       while len(current) <= list_index:
         current.append(None)
       if is_last:
+        if current[list_index] is not None or current_path in assigned_paths:
+          _raise_path_conflict(path, current[list_index])
         current[list_index] = value
+        assigned_paths.add(current_path)
       else:
         child = current[list_index]
+        if current_path in assigned_paths:
+          _raise_path_conflict(path, child)
         if child is None:
           child = _new_container(next_part)
           current[list_index] = child
+        elif not isinstance(child, list | dict):
+          _raise_path_conflict(path, child)
         current = cast("list[Any] | dict[str, Any]", child)
       continue
 
     if is_last:
+      if part in current:
+        _raise_path_conflict(path, current[part])
       current[part] = value
+      assigned_paths.add(current_path)
     else:
-      child = current.get(part)
-      if child is None:
+      if current_path in assigned_paths:
+        _raise_path_conflict(path, current[part])
+      if part not in current:
         child = _new_container(next_part)
         current[part] = child
+      else:
+        child = current[part]
+        if not isinstance(child, list | dict):
+          _raise_path_conflict(path, child)
       current = cast("list[Any] | dict[str, Any]", child)
 
 
 def unflatten_config(flat: dict[str, Any], *, sep: str = "__") -> dict[str, Any]:
   """Expand flattened config data into nested dictionaries/lists."""
+  if not sep:
+    raise ValueError("Flatten separator must not be empty")
+
   nested: dict[str, Any] = {}
+  assigned_paths: set[tuple[str, ...]] = set()
   for key, value in flat.items():
     if not key:
       raise ValueError("Flattened config keys must not be empty")
-    _set_path(nested, key.split(sep), value)
+    _set_path(nested, key.split(sep), value, key, assigned_paths)
   return nested
 
 
