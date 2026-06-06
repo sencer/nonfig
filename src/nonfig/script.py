@@ -194,7 +194,9 @@ def _describe_model(
     path = f"{prefix}.{name}" if prefix else name
     if isinstance(value, MakeableModel):
       lines.append(f"{path} (nested config)")
-      lines.extend(_describe_model(value, prefix=path, visited=visited))
+      lines.extend(
+        _describe_model(cast("MakeableModel[Any]", value), prefix=path, visited=visited)
+      )
       continue
 
     annotation = _annotation_name(field_info.annotation)
