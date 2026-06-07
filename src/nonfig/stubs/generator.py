@@ -1374,6 +1374,8 @@ def generate_stub_content(
   tree = ast.parse(source)
 
   configurable_names = {info.name for info in infos}
+  wrapped_names = {info.name for info in infos if info.is_wrapped}
+  transform_aliases = aliases | wrapped_names
 
   public_classes, public_funcs, public_constants = _extract_public_items(
     tree, configurable_names, aliases
@@ -1382,7 +1384,9 @@ def generate_stub_content(
   if not infos and not public_classes and not public_funcs and not public_constants:
     return ""
 
-  configurable_stubs = _generate_configurable_stubs(infos, aliases, configurable_names)
+  configurable_stubs = _generate_configurable_stubs(
+    infos, transform_aliases, configurable_names
+  )
 
   # Combine all stubs to collect used names
   all_stubs = "\n\n".join(

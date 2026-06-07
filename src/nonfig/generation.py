@@ -185,12 +185,12 @@ def configurable[T](
 
 
 @overload
-def wrap_external[T](
+def wrap_external[T](  # pyright: ignore[reportOverlappingOverload]
   target: type[T],
   *,
   overrides: dict[str, Any] | None = None,
   runtime_args: Iterable[str] | None = None,
-) -> type[MakeableModel[T]]: ...  # pyright: ignore[reportOverlappingOverload] # fmt: skip
+) -> type[MakeableModel[T]]: ...
 
 
 @overload
@@ -317,7 +317,7 @@ def _normalize_runtime_args(
       f"runtime_args for '{target_name}' must be an iterable of parameter names, not a string."
     )
 
-  names = set(runtime_args)
+  names = set(cast("Iterable[Any]", runtime_args))
   invalid = [name for name in names if not isinstance(name, str)]
   if invalid:
     raise TypeError(

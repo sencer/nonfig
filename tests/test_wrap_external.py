@@ -104,6 +104,18 @@ def test_wrap_external_function_runtime_args():
   assert bound_fn.factor == pytest.approx(3.0)
 
 
+def test_wrap_external_function_annotation_is_config_param():
+  @configurable
+  def use_factory(data: str, factory: FactoryConfig) -> tuple[str, float]:
+    return data, factory()
+
+  config = use_factory.Config(factory={"x": 10.0, "y": 2.0})
+  bound_fn = config.make()
+
+  assert "factory" in use_factory.Config.model_fields
+  assert bound_fn("payload") == ("payload", pytest.approx(12.0))
+
+
 def test_wrap_external_function_runtime_args_positional_only():
   def scale(data: list[float], /, factor: float = 2.0) -> list[float]:
     return [x * factor for x in data]

@@ -225,6 +225,23 @@ def _is_configurable_callable_default(
   return ".Type" in ann_str
 
 
+def _is_config_annotation(ann: ast.expr | None, config_names: set[str]) -> bool:
+  """Check if an annotation names a known configurable/config class."""
+  if ann is None:
+    return False
+  if isinstance(ann, ast.Name):
+    if ann.id in {"Any", "None", "bool", "bytes", "float", "int", "str"}:
+      return False
+    return ann.id in config_names
+  if (
+    isinstance(ann, ast.Attribute)
+    and ann.attr in {"Config", "Type"}
+    and isinstance(ann.value, ast.Name)
+  ):
+    return ann.value.id in config_names
+  return False
+
+
 def _extract_constraints_from_hyper(node: ast.expr, param_name: str) -> None:
   """Extract and validate constraints from a Hyper annotation.
 
@@ -328,8 +345,11 @@ def _scan_function(
     default = node.args.defaults[default_idx] if default_idx >= 0 else None
 
     is_hyper = False
-    if (ann and _is_hyper_annotation(ann)) or _is_implicit_hyper_default(
-      default, ann, config_names or set()
+    known_config_names = config_names or set()
+    if (
+      (ann and _is_hyper_annotation(ann))
+      or _is_config_annotation(ann, known_config_names)
+      or _is_implicit_hyper_default(default, ann, known_config_names)
     ):
       is_hyper = True
 
@@ -669,6 +689,11 @@ def _extract_wrapped_configs(
 ) -> list[ConfigurableInfo]:
   """Extract information from wrap_external assignments."""
   results: list[ConfigurableInfo] = []
+  function_returns = {
+    node.name: _get_annotation_str(node.returns)
+    for node in tree.body
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+  }
   for node in tree.body:
     if isinstance(node, ast.Assign):
       targets: list[ast.AST] = []
@@ -698,13 +723,17 @@ def _extract_wrapped_configs(
           if is_wrap and v.args:
             target_arg = v.args[0]
             target_name = ast.unparse(target_arg)
+            if isinstance(target_arg, ast.Name) and target_arg.id in function_returns:
+              return_type = f"Callable[..., {function_returns[target_arg.id]}]"
+            else:
+              return_type = target_name
 
             results.append(
               ConfigurableInfo(
                 name=t.id,
                 is_class=True,
                 params=[],
-                return_type=target_name,
+                return_type=return_type,
                 is_wrapped=True,
               )
             )

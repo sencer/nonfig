@@ -955,7 +955,12 @@ def extract_function_hyper_params(
     # Only extract Hyper-annotated parameters OR implicit hyper params
     is_hyper = all_params or has_hyper_marker(field_type)
 
-    # Check for implicit hyper: default is DEFAULT, MakeableModel, or configurable item
+    # Check for implicit hyper:
+    # - annotation is itself a Config/configurable type
+    # - default is DEFAULT, MakeableModel, or configurable item
+    if not is_hyper and _get_config_class(field_type):
+      is_hyper = True
+
     if not is_hyper and (
       isinstance(param.default, DefaultSentinel) or _get_config_class(param.default)
     ):

@@ -374,9 +374,7 @@ class Experiment:
 
 
 # Instantiate with overrides
-config = Experiment.Config(
-  clusterer=KMeansConfig(n_clusters=8, random_state=0)
-)
+config = Experiment.Config(clusterer=KMeansConfig(n_clusters=8, random_state=0))
 experiment = config.make()  # experiment.clusterer is a real KMeans instance
 experiment.clusterer.fit(data)
 ```
@@ -397,7 +395,7 @@ KMeansConfig = wrap_external(
 
 There is a key difference in how parameters are extracted between the two methods:
 
-- **`@configurable` (Selective):** Only extracts parameters explicitly annotated with `Hyper[...]`, `DEFAULT`, or a `Config` class as a default value. Regular parameters are treated as runtime arguments that must be passed to `.make()`.
+- **`@configurable` (Selective):** Only extracts parameters explicitly annotated with `Hyper[...]`, `DEFAULT`, a `Config` class as a default value, or an annotation that is itself a Config type. Regular parameters are treated as runtime arguments that must be passed to `.make()`.
 - **`wrap_external` (Greedy):** Automatically extracts every supported parameter in the target's signature into the configuration by default. For external functions, `runtime_args` can leave selected parameters for call time.
 
 For external functions, use `runtime_args` to leave selected parameters for call

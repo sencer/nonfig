@@ -73,8 +73,9 @@ m = config.make()  # Returns Model instance
 ### Configuring Functions (Selective)
 
 For functions, `@configurable` is **selective**. It only extracts parameters marked
-with `Hyper[T]`, `DEFAULT`, or a Config object. Other parameters are treated as
-"runtime arguments" that must be passed when calling the configured function.
+with `Hyper[T]`, `DEFAULT`, a Config object, or an annotation that is itself a
+Config type. Other parameters are treated as "runtime arguments" that must be
+passed when calling the configured function.
 
 ```python
 from nonfig import Gt, Hyper, configurable

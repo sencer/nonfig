@@ -1324,6 +1324,43 @@ def my_func(x: int = DEFAULT):
       p.unlink()
 
 
+def test_scan_config_annotation_as_implicit_hyper(tmp_path: Path):
+  source_file = tmp_path / "config_annotation.py"
+  source_file.write_text(
+    dedent("""
+        from nonfig import configurable, wrap_external
+
+        def make_grid(start: int, stop: int, num: int = 11) -> tuple[int, int, int]:
+            return start, stop, num
+
+        GridFn = wrap_external(make_grid)
+
+        @configurable
+        def my_func(data: str, grid_fn: GridFn):
+            return data, grid_fn()
+    """),
+    encoding="utf-8",
+  )
+
+  infos, aliases = scan_module(source_file)
+  content = generate_stub_content(infos, source_file, aliases)
+
+  info = next(i for i in infos if i.name == "my_func")
+  param_names = {p.name for p in info.params}
+  call_names = {p[0] for p in info.call_params}
+
+  assert "grid_fn" in param_names
+  assert "grid_fn" not in call_names
+  assert "data" in call_names
+  assert (
+    "class GridFn(_NCMakeableModel[Callable[..., tuple[int, int, int]]]):" in content
+  )
+  assert "def make(self) -> Callable[..., tuple[int, int, int]]: ..." in content
+  assert "grid_fn: GridFn" in content
+  assert "grid_fn: GridFn.Config" not in content
+  assert "GridFn = wrap_external" not in content
+
+
 def test_scan_mixed_params():
   source = """
 
