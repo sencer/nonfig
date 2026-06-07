@@ -279,21 +279,27 @@ config = System.Config(comp=SubComponent.Config(val=10, sub_val=20))
 
 ### External Components (`wrap_external`)
 
-Make third-party classes (e.g., from PyTorch or Scikit-learn) configurable without
-modifying their code. `wrap_external` is always **greedy**, capturing every
-parameter in the signature.
+Make third-party classes (e.g., from JAX or Scikit-learn) configurable without
+modifying their code. `wrap_external` is greedy by default, capturing every
+supported parameter in the signature.
 
 ```python
-from torch.optim import Adam
-from nonfig import DEFAULT, Gt, Hyper, configurable, wrap_external
+from sklearn.cluster import KMeans
+from nonfig import DEFAULT, Ge, Hyper, configurable, wrap_external
 
-AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt[0]]})
+KMeansConfig = wrap_external(KMeans, overrides={"n_clusters": Hyper[int, Ge[1]]})
 
 
 @configurable
 class Experiment:
-  def __init__(self, opt: AdamConfig = DEFAULT):
-    self.opt = opt
+  def __init__(self, clusterer: KMeansConfig = DEFAULT):
+    self.clusterer = clusterer
+
+
+experiment = Experiment.Config(
+  clusterer=KMeansConfig(n_clusters=8, random_state=0)
+).make()
+experiment.clusterer.fit(data)
 ```
 
 ### Function Type Proxies (`.Type`)

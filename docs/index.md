@@ -353,26 +353,32 @@ def train(*, precision: Hyper[Precision] = Precision.FLOAT32): ...
 ## External Components
 
 You can make external classes or functions configurable without modifying their source
-code using `wrap_external`. This is particularly useful for library code (e.g., PyTorch,
-JAX, Scikit-learn).
+code using `wrap_external`. This is particularly useful for library code (e.g., JAX,
+Scikit-learn).
 
 ```python
-from torch.optim import Adam
-from nonfig import wrap_external, configurable, DEFAULT
+from sklearn.cluster import KMeans
+from nonfig import DEFAULT, Ge, Hyper, configurable, wrap_external
 
 # Wrap the external class to get a Config class
-AdamConfig = wrap_external(Adam)
+KMeansConfig = wrap_external(
+  KMeans,
+  overrides={"n_clusters": Hyper[int, Ge[1]]},
+)
 
 
 @configurable
-class Trainer:
-  def __init__(self, optimizer: AdamConfig = DEFAULT):
-    self.optimizer = optimizer
+class Experiment:
+  def __init__(self, clusterer: KMeansConfig = DEFAULT):
+    self.clusterer = clusterer
 
 
 # Instantiate with overrides
-config = Trainer.Config(optimizer=AdamConfig(lr=0.01))
-trainer = config.make()  # trainer.optimizer is a real Adam instance
+config = Experiment.Config(
+  clusterer=KMeansConfig(n_clusters=8, random_state=0)
+)
+experiment = config.make()  # experiment.clusterer is a real KMeans instance
+experiment.clusterer.fit(data)
 ```
 
 ### Overriding External Parameters
@@ -381,7 +387,10 @@ You can provide type overrides when wrapping external components to add `Hyper`
 constraints or specify nested configurations:
 
 ```python
-AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt[0]]})
+KMeansConfig = wrap_external(
+  KMeans,
+  overrides={"n_clusters": Hyper[int, Ge[1]]},
+)
 ```
 
 ### Selective vs. Greedy Configuration
@@ -389,18 +398,18 @@ AdamConfig = wrap_external(Adam, overrides={"lr": Hyper[float, Gt[0]]})
 There is a key difference in how parameters are extracted between the two methods:
 
 - **`@configurable` (Selective):** Only extracts parameters explicitly annotated with `Hyper[...]`, `DEFAULT`, or a `Config` class as a default value. Regular parameters are treated as runtime arguments that must be passed to `.make()`.
-- **`wrap_external` (Greedy):** Automatically extracts **every parameter** in the target's signature into the configuration. This is because external code is assumed to be fully delegated to the `nonfig` construction engine.
+- **`wrap_external` (Greedy):** Automatically extracts every supported parameter in the target's signature into the configuration by default. For external functions, `runtime_args` can leave selected parameters for call time.
 
-To limit which parameters are configurable in an external library, wrap it in a local `@configurable` function:
+For external functions, use `runtime_args` to leave selected parameters for call
+time while greedily configuring the rest:
 
 ```python
-# Instead of wrapping Adam directly (greedy):
-# AdamConfig = wrap_external(Adam)
+import numpy as np
 
-# Wrap it locally to only expose 'lr' (selective):
-@configurable
-def my_adam(params, lr: Hyper[float] = 0.001):
-  return Adam(params, lr=lr)
+GridConfig = wrap_external(np.linspace, runtime_args=["start", "stop"])
+
+grid = GridConfig(num=11).make()
+values = grid(0, 1)
 ```
 
 ## Function Type Proxies

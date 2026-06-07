@@ -10,7 +10,7 @@ and functions.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import inspect
 import threading
 from typing import (
@@ -185,12 +185,20 @@ def configurable[T](
 
 
 @overload
-def wrap_external[T](target: type[T], *, overrides: dict[str, Any] | None = None) -> type[MakeableModel[T]]: ...  # pyright: ignore[reportOverlappingOverload] # fmt: skip
+def wrap_external[T](
+  target: type[T],
+  *,
+  overrides: dict[str, Any] | None = None,
+  runtime_args: Iterable[str] | None = None,
+) -> type[MakeableModel[T]]: ...  # pyright: ignore[reportOverlappingOverload] # fmt: skip
 
 
 @overload
 def wrap_external[T, **P](
-  target: Callable[P, T], *, overrides: dict[str, Any] | None = None
+  target: Callable[P, T],
+  *,
+  overrides: dict[str, Any] | None = None,
+  runtime_args: Iterable[str] | None = None,
 ) -> type[MakeableModel[Callable[P, T]]]: ...
 
 
@@ -198,14 +206,16 @@ def wrap_external(
   target: type[Any] | Callable[..., Any],
   *,
   overrides: dict[str, Any] | None = None,
+  runtime_args: Iterable[str] | None = None,
 ) -> type[MakeableModel[Any]]:
   """
   Wrap an external class or function to make it configurable without modification.
 
   Unlike ``@configurable`` (which only extracts ``Hyper``-annotated
-  parameters), ``wrap_external`` extracts **every** parameter in the
-  target's signature.  This is intended for library code that you
-  cannot (or don't want to) modify.
+  parameters), ``wrap_external`` extracts every supported parameter in the
+  target's signature by default. For function targets, names listed in
+  ``runtime_args`` are left as call-time arguments instead. This is intended
+  for library code that you cannot (or don't want to) modify.
 
   Returns a Config class (``MakeableModel`` subclass) whose ``make()``
   instantiates the original target.
@@ -215,6 +225,9 @@ def wrap_external(
     overrides: Optional mapping of parameter names to replacement types.
                Use this to add ``Hyper`` constraints or substitute nested
                Config types that the automatic extraction cannot infer.
+    runtime_args: Optional iterable of function parameter names to leave out
+                  of the Config and pass when the made callable is invoked.
+                  Only valid for function targets.
 
   Raises:
     ValueError: If the target contains positional-only parameters.
@@ -222,20 +235,26 @@ def wrap_external(
 
   Example:
     ```python
-    from torch.optim import Adam
-    AdamConfig = wrap_external(Adam)
+    from sklearn.cluster import KMeans
+    KMeansConfig = wrap_external(KMeans)
 
     @configurable
     @dataclass
-    class TrainConfig:
-      optimizer: AdamConfig = DEFAULT
+    class ExperimentConfig:
+      clusterer: KMeansConfig = DEFAULT
 
-    config = TrainConfig(optimizer=AdamConfig(lr=0.01))
-    trainer = config.make()
+    config = ExperimentConfig(clusterer=KMeansConfig(n_clusters=8))
+    experiment = config.make()
     ```
   """
   target_name = getattr(target, "__name__", type(target).__name__)
+  runtime_arg_names = _normalize_runtime_args(runtime_args, target_name)
   if isinstance(target, type):
+    if runtime_arg_names:
+      raise ValueError(
+        f"runtime_args is only supported for function targets; '{target_name}' is a class."
+      )
+
     # Check for positional-only arguments which we cannot support as keyword-only fields
     sig = inspect.signature(target)
     if any(
@@ -255,23 +274,76 @@ def wrap_external(
   if callable(target):
     # Check for positional-only arguments which we cannot support as keyword-only fields
     sig = inspect.signature(target)
-    if any(
-      p.kind == inspect.Parameter.POSITIONAL_ONLY for p in sig.parameters.values()
-    ):
+    _validate_runtime_args(target_name, sig, runtime_arg_names)
+
+    positional_only_config_args = [
+      name
+      for name, p in sig.parameters.items()
+      if p.kind == inspect.Parameter.POSITIONAL_ONLY and name not in runtime_arg_names
+    ]
+    if positional_only_config_args:
       raise ValueError(
         f"Cannot wrap '{target_name}' because it contains positional-only parameters. "
         + "Please provide a wrapper function that accepts these parameters as regular arguments "
-        + "and passes them positionally to the target."
+        + "and passes them positionally to the target, or include them in runtime_args."
       )
 
-    params = extract_function_hyper_params(target, all_params=True)
+    params = extract_function_hyper_params(
+      target, all_params=True, exclude=runtime_arg_names
+    )
     if overrides:
+      runtime_overrides = runtime_arg_names & set(overrides)
+      if runtime_overrides:
+        names = ", ".join(sorted(runtime_overrides))
+        raise ValueError(
+          f"Cannot override runtime argument(s) for '{target_name}': {names}"
+        )
       _apply_wrap_overrides(target, params, overrides)
     return cast("type[MakeableModel[Any]]", _create_function_config(target, params))
 
   raise TypeError(
     f"wrap_external requires a class or function, got {type(target).__name__}: {target!r}"
   )
+
+
+def _normalize_runtime_args(
+  runtime_args: Iterable[str] | None, target_name: str
+) -> set[str]:
+  """Normalize and validate the runtime_args option."""
+  if runtime_args is None:
+    return set()
+  if isinstance(runtime_args, str | bytes):
+    raise TypeError(
+      f"runtime_args for '{target_name}' must be an iterable of parameter names, not a string."
+    )
+
+  names = set(runtime_args)
+  invalid = [name for name in names if not isinstance(name, str)]
+  if invalid:
+    raise TypeError(
+      f"runtime_args for '{target_name}' must contain only strings, got {invalid[0]!r}."
+    )
+  return names
+
+
+def _validate_runtime_args(
+  target_name: str, sig: inspect.Signature, runtime_args: set[str]
+) -> None:
+  """Validate that runtime_args names are real function parameters."""
+  if not runtime_args:
+    return
+
+  valid_names = {
+    name
+    for name, param in sig.parameters.items()
+    if param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
+  }
+  unknown = runtime_args - valid_names
+  if unknown:
+    names = ", ".join(sorted(unknown))
+    raise ValueError(
+      f"runtime_args for '{target_name}' contains unknown parameter(s): {names}"
+    )
 
 
 def _resolve_base_type(current_type: Any) -> Any:

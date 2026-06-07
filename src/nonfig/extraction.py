@@ -910,6 +910,7 @@ def extract_function_hyper_params(
   skip_first: bool = False,
   *,
   all_params: bool = False,
+  exclude: set[str] | None = None,
 ) -> dict[str, tuple[Any, FieldInfo]]:
   """
   Extract Hyper-annotated parameters from a function.
@@ -922,9 +923,11 @@ def extract_function_hyper_params(
       func: The function to extract from
       skip_first: If True, skip the first parameter (for methods)
       all_params: If True, extract all parameters.
+      exclude: Parameter names to leave as call-time arguments.
   """
   params: dict[str, tuple[Any, FieldInfo]] = {}
   func_name = getattr(func, "__name__", type(func).__name__)
+  excluded = exclude or set()
 
   sig = inspect.signature(func)
   hints = get_type_hints_safe(func)
@@ -934,6 +937,9 @@ def extract_function_hyper_params(
     param_list = param_list[1:]
 
   for name, param in param_list:
+    if name in excluded:
+      continue
+
     # Skip *args and **kwargs
     if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
       continue

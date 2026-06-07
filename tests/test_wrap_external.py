@@ -90,6 +90,55 @@ def test_wrap_external_function():
   assert app.factory() == pytest.approx(6.0)
 
 
+def test_wrap_external_function_runtime_args():
+  def scale(data: list[float], factor: float = 2.0) -> list[float]:
+    return [x * factor for x in data]
+
+  scale_config_cls = wrap_external(scale, runtime_args=["data"])
+
+  config = scale_config_cls(factor=3.0)
+  bound_fn = config.make()
+
+  assert "data" not in scale_config_cls.model_fields
+  assert bound_fn([1.0, 2.0]) == [3.0, 6.0]
+  assert bound_fn.factor == pytest.approx(3.0)
+
+
+def test_wrap_external_function_runtime_args_positional_only():
+  def scale(data: list[float], /, factor: float = 2.0) -> list[float]:
+    return [x * factor for x in data]
+
+  scale_config_cls = wrap_external(scale, runtime_args=["data"])
+  bound_fn = scale_config_cls(factor=4.0).make()
+
+  assert bound_fn([1.0, 2.0]) == [4.0, 8.0]
+
+
+def test_wrap_external_runtime_args_class_error():
+  with pytest.raises(ValueError, match="only supported for function targets"):
+    wrap_external(ExternalModel, runtime_args=["name"])
+
+
+def test_wrap_external_runtime_args_dataclass_error():
+  @dataclass
+  class ExternalDataclass:
+    x: int
+
+  with pytest.raises(ValueError, match="only supported for function targets"):
+    wrap_external(ExternalDataclass, runtime_args=["x"])
+
+
+def test_wrap_external_runtime_args_validation():
+  with pytest.raises(TypeError, match="not a string"):
+    wrap_external(external_factory, runtime_args="x")
+
+  with pytest.raises(ValueError, match="unknown parameter"):
+    wrap_external(external_factory, runtime_args=["missing"])
+
+  with pytest.raises(ValueError, match="Cannot override runtime"):
+    wrap_external(external_factory, runtime_args=["x"], overrides={"x": int})
+
+
 def test_serialization():
   model_config_cls = wrap_external(ExternalModel)
   config = model_config_cls(name="serialized", layers=10)
