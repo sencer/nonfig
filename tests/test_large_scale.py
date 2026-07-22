@@ -119,8 +119,8 @@ def test_config_serialization_performance() -> None:
 
   @configurable
   def process(
-    data: Hyper[list[int]] = None,
-    mapping: Hyper[dict[str, int]] = None,
+    data: Hyper[list[int] | None] = None,
+    mapping: Hyper[dict[str, int] | None] = None,
   ) -> int:
     if mapping is None:
       mapping = {f"k{i}": i for i in range(50)}

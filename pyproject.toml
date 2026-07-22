@@ -201,6 +201,8 @@ line-ending = "auto"
 [tool.basedpyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
 
 # ============================================================
 # IMPORT AND MODULE CHECKS

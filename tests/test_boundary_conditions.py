@@ -250,7 +250,9 @@ def test_list_length_boundaries() -> None:
   """Test MinLen/MaxLen work on lists at boundaries."""
 
   @configurable
-  def process(items: Hyper[list[int], MinLen[1], MaxLen[3]] = None) -> list[int]:
+  def process(
+    items: Hyper[list[int] | None, MinLen[1], MaxLen[3]] = None,
+  ) -> list[int]:
     if items is None:
       items = [1, 2]
     return items

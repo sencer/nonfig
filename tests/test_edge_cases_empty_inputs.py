@@ -28,7 +28,7 @@ def test_empty_list_parameter() -> None:
   """Test function with empty list as default."""
 
   @configurable
-  def process(data: list[float], items: Hyper[list[int]] = None) -> float:
+  def process(data: list[float], items: Hyper[list[int] | None] = None) -> float:
     if items is None:
       items = []
     return sum(data) + len(items)
@@ -119,7 +119,7 @@ def test_empty_dict_parameter() -> None:
   @configurable
   def process(
     data: int,
-    mapping: Hyper[dict[str, int]] = None,
+    mapping: Hyper[dict[str, int] | None] = None,
   ) -> int:
     if mapping is None:
       mapping = {}

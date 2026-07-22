@@ -11,19 +11,22 @@ and functions.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+import dataclasses
 import inspect
 import threading
 from typing import (
   TYPE_CHECKING,
+  Annotated,
   Any,
   cast,
   overload,
 )
 
-from pydantic import create_model
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter, create_model
 from pydantic_core import PydanticUndefined
 
 from nonfig.extraction import (
+  _get_config_class_for_type,
   extract_class_params,
   extract_function_hyper_params,
 )
@@ -61,6 +64,52 @@ _NONFIG_RESERVED_NAMES = {
 }
 
 _ALL_RESERVED_NAMES = _RESERVED_PYDANTIC_NAMES | _NONFIG_RESERVED_NAMES
+
+
+def _reject_configured_positional_only(
+  target: type[Any] | Callable[..., Any], field_names: set[str]
+) -> None:
+  positional_only = [
+    name
+    for name, param in inspect.signature(target).parameters.items()
+    if param.kind == inspect.Parameter.POSITIONAL_ONLY and name in field_names
+  ]
+  if positional_only:
+    names = ", ".join(positional_only)
+    target_name = getattr(target, "__name__", type(target).__name__)
+    raise ValueError(
+      f"Cannot configure '{target_name}' because positional-only parameters "
+      + f"cannot be Config fields: {names}. Use a wrapper that accepts them by keyword."
+    )
+
+
+def _validate_static_defaults(params: dict[str, tuple[Any, FieldInfo]]) -> None:
+  """Validate and coerce declared defaults once, when the Config is created."""
+  adapter_config = ConfigDict(arbitrary_types_allowed=True)
+  for annotation, field_info in params.values():
+    if field_info.default is PydanticUndefined:
+      continue
+    try:
+      try:
+        adapter = TypeAdapter(Annotated[annotation, field_info], config=adapter_config)
+      except PydanticUserError as error:
+        if error.code != "type-adapter-config-unused":
+          raise
+        adapter = TypeAdapter(Annotated[annotation, field_info])
+      field_info.default = adapter.validate_python(field_info.default)
+    except PydanticUserError as error:
+      if error.code != "class-not-fully-defined":
+        raise
+
+
+def _has_current_config(cls: type[Any]) -> bool:
+  config_attr = cls.__dict__.get("Config")
+  return (
+    isinstance(config_attr, type)
+    and issubclass(config_attr, MakeableModel)
+    and getattr(cast("Any", config_attr), "__nonfig_target_init__", None)
+    is cls.__init__
+  )
 
 
 def _to_pascal_case(name: str) -> str:
@@ -592,35 +641,41 @@ def _apply_wrap_overrides(
 
 
 def _configurable_class[T](
-  cls: type[T], *, overrides: dict[str, Any] | None = None
+  cls: type[T], *, overrides: dict[str, Any] | None = None, _auto: bool = False
 ) -> type[T]:
   """Apply configurable to a class or dataclass."""
   # Fast path: check if THIS class has its OWN Config (not inherited)
-  if not overrides and "Config" in cls.__dict__:
-    config_attr = cls.__dict__["Config"]
-    if isinstance(config_attr, type) and issubclass(config_attr, MakeableModel):
-      return cls
+  if not overrides and _has_current_config(cls):
+    return cls
 
   with _decoration_lock:
     # Double-check after acquiring lock - check cls.__dict__ to avoid inherited Config
-    if not overrides and "Config" in cls.__dict__:
-      config_attr = cls.__dict__["Config"]
-      if isinstance(config_attr, type) and issubclass(config_attr, MakeableModel):
-        return cls
+    if not overrides and _has_current_config(cls):
+      return cls
 
     # Extract parameters
     params = extract_class_params(cls)
+    _reject_configured_positional_only(cls, set(params))
 
     # Apply overrides if present
     if overrides:
       _apply_wrap_overrides(cls, params, overrides)
 
     # Create the Config class (includes validation hook if present)
-    config_cls = _create_class_config(cls, params)
+    pending_dataclass = (
+      _auto
+      and dataclasses.is_dataclass(cls)
+      and "__dataclass_fields__" not in cls.__dict__
+    )
+    config_cls = _create_class_config(
+      cls, params, validate_defaults=not pending_dataclass
+    )
+    config_cls.__nonfig_target_init__ = cls.__init__
 
     if not overrides:
       # Attach to the original class
       cls.Config = config_cls
+      _get_config_class_for_type.cache_clear()
 
       # Add specialization support via brackets: Client[module: Sub]
       # Capture the original __class_getitem__ before we overwrite it.
@@ -642,9 +697,9 @@ def _configurable_class[T](
             # It's already a direct callable
             return original_cgi(cls_arg, overrides_arg)
           # 2. Otherwise delegate to the inherited one via super() (e.g. Generic.__class_getitem__).
-          s = super(cls, cls_arg)
+          s = cast("Any", super(cls, cls_arg))
           if hasattr(s, "__class_getitem__"):
-            return s.__class_getitem__(overrides_arg)  # pyright: ignore[reportUnknownMemberType]
+            return s.__class_getitem__(overrides_arg)
           raise TypeError(
             f"Specialization requires a dictionary of overrides, got {type(overrides_arg).__name__}"
           )
@@ -672,6 +727,7 @@ def _configurable_class[T](
       # but we don't want to inject __init_subclass__ again or add brackets to it
       # (though they will have them via inheritance)
       cls.Config = config_cls
+      _get_config_class_for_type.cache_clear()
 
     return cls
 
@@ -701,7 +757,7 @@ def _inject_init_subclass(cls: type[Any]) -> None:
     # 2. Automatically make the subclass configurable
     # The configurable() function is idempotent (checks for Config existence)
     # We must call it on sub_cls, not cls
-    configurable(sub_cls)
+    _configurable_class(sub_cls, _auto=True)
 
   # Attach as a classmethod
   # Explicitly use setattr because __init_subclass__ type is special and direct assignment fails type check
@@ -709,7 +765,10 @@ def _inject_init_subclass(cls: type[Any]) -> None:
 
 
 def _create_class_config[T](
-  cls: type[T], params: dict[str, tuple[Any, FieldInfo]]
+  cls: type[T],
+  params: dict[str, tuple[Any, FieldInfo]],
+  *,
+  validate_defaults: bool = True,
 ) -> type[MakeableModel[T]]:
   """Create a Config class for a target class."""
   # Check for reserved names
@@ -719,6 +778,8 @@ def _create_class_config[T](
       raise ValueError(
         f"Parameter '{name}' is reserved by {source} and cannot be used as a Config field. Please rename this parameter in your __init__ or dataclass."
       )
+  if validate_defaults:
+    _validate_static_defaults(params)
 
   # Check for __config_validate__ hook and create validator if present
   validators: dict[str, Any] = {}
@@ -854,6 +915,7 @@ def _configurable_function(
 
     # Extract only Hyper parameters
     hyper_params = extract_function_hyper_params(func, skip_first=skip_first)
+    _reject_configured_positional_only(func, set(hyper_params))
 
     # Apply overrides if present
     if overrides:
@@ -868,6 +930,7 @@ def _configurable_function(
     # Attach Config and Type directly to the function
     func.Config = config_cls
     func.Type = type_proxy
+    _get_config_class_for_type.cache_clear()
 
     if not overrides:
       # Expose default hyperparameters as attributes on the function
@@ -898,6 +961,7 @@ def _create_function_config(
       raise ValueError(
         f"Parameter '{name}' is reserved by {source} and cannot be used as a Config field. Please rename this parameter in function '{func_name}'."
       )
+  _validate_static_defaults(params)
 
   # The return type is a callable that takes non-Hyper args
   return_type = Callable[..., Any]

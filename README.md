@@ -5,10 +5,11 @@
 
 **Automatic Pydantic config generation from class and function signatures.**
 
-`nonfig` turns Python classes and selected function parameters into configurable,
-serializable, validated Pydantic models. It keeps configuration code-first:
-compose components with `DEFAULT`, mark tunable values with `Hyper[T]`, inspect
-search spaces, run scripts from editable JSON, and generate stubs for IDEs.
+`nonfig` turns Python classes and selected function parameters into
+configurable, serializable, validated Pydantic models. It keeps configuration
+code-first: compose components with `DEFAULT`, mark tunable values with
+`Hyper[T]`, inspect search spaces, run scripts from editable JSON, and generate
+stubs for IDEs.
 
 ## Quick Example
 
@@ -51,8 +52,9 @@ pip install nonfig[yaml]
 
 ### Configuring Classes (Greedy)
 
-When you apply `@configurable` to a class, `nonfig` captures **all** parameters from
-your `__init__` method (or dataclass fields) and generates a `.Config` class.
+When you apply `@configurable` to a class, `nonfig` captures **all** parameters
+from your `__init__` method (or dataclass fields) and generates a `.Config`
+class.
 
 ```python
 @configurable
@@ -72,10 +74,10 @@ m = config.make()  # Returns Model instance
 
 ### Configuring Functions (Selective)
 
-For functions, `@configurable` is **selective**. It only extracts parameters marked
-with `Hyper[T]`, `DEFAULT`, a Config object, or an annotation that is itself a
-Config type. Other parameters are treated as "runtime arguments" that must be
-passed when calling the configured function.
+For functions, `@configurable` is **selective**. It only extracts parameters
+marked with `Hyper[T]`, `DEFAULT`, a Config object, or an annotation that is
+itself a Config type. Other parameters are treated as "runtime arguments" that
+must be passed when calling the configured function.
 
 ```python
 from nonfig import Gt, Hyper, configurable
@@ -101,9 +103,9 @@ trainer(my_dataset)  # Uses epochs=20, lr=0.01
 ### Nested Configuration & `DEFAULT`
 
 The power of `nonfig` lies in its ability to compose configurations. Any
-`@configurable` class used as a type hint is automatically transformed into a nested
-configuration. Use `DEFAULT` to automatically instantiate the nested config with its
-own defaults.
+`@configurable` class used as a type hint is automatically transformed into a
+nested configuration. Use `DEFAULT` to automatically instantiate the nested
+config with its own defaults.
 
 ```python
 @configurable
@@ -120,9 +122,10 @@ assert isinstance(trainer.optimizer, Optimizer)
 
 ### Deep Specialization (Bracket Syntax)
 
-You can specialize any `@configurable` class or function at runtime using bracket
-syntax. This creates a new specialized component with updated hyperparameters,
-allowing for easy "currying" of configurations and deep overrides.
+You can specialize any `@configurable` class or function at runtime using
+bracket syntax. This creates a new specialized component with updated
+hyperparameters, allowing for easy "currying" of configurations and deep
+overrides.
 
 ```python
 # Create a specialized Client that uses a specific SubA as its default module
@@ -147,8 +150,12 @@ SpecProcess = process.Type[{"lr": 0.001}]
 
 ### Validation & Constraints
 
-Use `Hyper[T, ...]` to attach Pydantic-style constraints to your parameters. These
-are enforced whenever a `.Config` is created.
+Use `Hyper[T, ...]` to attach Pydantic-style constraints to your parameters.
+These are enforced whenever a `.Config` is created.
+
+Declared defaults are checked when `@configurable` runs, so an invalid default
+fails early instead of reaching `.make()`. If `None` is a real value, say so in
+the type: `Hyper[list[int] | None] = None`.
 
 ```python
 from nonfig import Ge, Gt, Hyper, Le, MinLen, Pattern, configurable
@@ -164,14 +171,14 @@ class Network:
   ): ...
 ```
 
-**Available constraints:** `Ge` (>=), `Gt` (>), `Le` (<=), `Lt` (<), `MinLen`, `MaxLen`,
-`MultipleOf`, `Pattern`.
+**Available constraints:** `Ge` (>=), `Gt` (>), `Le` (\<=), `Lt` (\<), `MinLen`,
+`MaxLen`, `MultipleOf`, `Pattern`.
 
 ### Suggested Search Metadata
 
-Use `Suggested[...]` inside `Hyper[...]` for search-space hints that should **not**
-be enforced during Config validation. This lets you keep production validation broad
-while still giving optimizers or UI tools useful defaults.
+Use `Suggested[...]` inside `Hyper[...]` for search-space hints that should
+**not** be enforced during Config validation. This lets you keep production
+validation broad while still giving optimizers or UI tools useful defaults.
 
 ```python
 from typing import Literal
@@ -197,13 +204,19 @@ class Model:
     self.method = method
 ```
 
-`default_search_space(Model.Config)` returns flattened `SearchParam` records with:
+`default_search_space(Model.Config)` returns flattened `SearchParam` records
+with:
+
 - `metadata`: enforced `Hyper[...]` metadata such as `Ge[0]`.
 - `suggested`: non-enforced metadata wrapped by `Suggested[...]`.
 - `choices`: finite categorical values inferred from `Literal[...]`.
 
-`Powers[10, -5, -2].values` expands to `(1e-5, 1e-4, 1e-3, 1e-2)`.
-Use `LogScale[2]` when a specific logarithm base is useful; bare `LogScale` is the
+Any `Literal[...]` Config field is categorical, even without `Hyper`.
+Conversely, a bare `Hyper[int]` has no range or choices to search, so it is
+omitted until you add constraints, `Suggested[...]`, or a `Literal[...]` domain.
+
+`Powers[10, -5, -2].values` expands to `(1e-5, 1e-4, 1e-3, 1e-2)`. Use
+`LogScale[2]` when a specific logarithm base is useful; bare `LogScale` is the
 default log-scale marker.
 
 ### Flattened Configs
@@ -221,15 +234,22 @@ nested = unflatten_config({"optimizer__lr": 0.001})
 assert nested == {"optimizer": {"lr": 0.001}}
 ```
 
----
+Empty nested dictionaries and lists are preserved. Dictionary keys must not
+contain the separator, and nested numeric keys are rejected because they are
+indistinguishable from list indexes in the flat form.
+
+______________________________________________________________________
 
 ## Features
 
 ### Inheritance & Smart Propagation
 
 `nonfig` supports automatic inheritance.
+
 - For **dataclasses**, inheritance works natively out of the box.
-- For **standard classes**, if a subclass includes `**kwargs` in its `__init__`, it automatically inherits all configurable parameters from all its parent classes by seamlessly walking the MRO.
+- For **standard classes**, if a subclass includes `**kwargs` in its `__init__`,
+  it automatically inherits all configurable parameters from all its parent
+  classes by seamlessly walking the MRO.
 
 ```python
 @configurable
@@ -321,12 +341,16 @@ class Pipeline:
     self.prep = prep
 ```
 
-
 ### Overriding Nested Defaults
 
-You can override default parameters of nested configurations directly within the type annotation using the `Overrides` utility. This is particularly useful for setting different defaults for the same configurable component used in different contexts.
+You can override default parameters of nested configurations directly within the
+type annotation using the `Overrides` utility. This is particularly useful for
+setting different defaults for the same configurable component used in different
+contexts.
 
-**Validation:** Since `nonfig` uses `extra="forbid"`, all overrides (including those in constant dictionaries) are strictly validated against the target's signature. Misspelled keys will raise a `ValidationError` at decoration time.
+**Validation:** Since `nonfig` uses `extra="forbid"`, all overrides (including
+those in constant dictionaries) are strictly validated against the target's
+signature. Misspelled keys will raise a `ValidationError` at decoration time.
 
 ```python
 from nonfig import Overrides
@@ -345,7 +369,6 @@ class Strategy:
     self.short_ma = short_ma
 ```
 
-
 You can also provide a full dictionary of overrides directly:
 
 ```python
@@ -358,7 +381,9 @@ class Strategy:
   long_ma: Overrides[moving_average.Type, D] = DEFAULT
 ```
 
-`Overrides` also supports multiple arguments, merging dictionaries, slice syntax, and even nested dictionaries to reach deeper into the configuration tree:
+`Overrides` also supports multiple arguments, merging dictionaries, slice
+syntax, and even nested dictionaries to reach deeper into the configuration
+tree:
 
 ```python
 @configurable
@@ -375,9 +400,9 @@ class ComplexStrategy:
 
 ### Leaf Markers
 
-Use `Leaf[T]` to disable "Config magic" for a specific parameter. This forces the
-field to accept **only** raw instances of the class, preventing `nonfig` from
-transforming it into a nested configuration.
+Use `Leaf[T]` to disable "Config magic" for a specific parameter. This forces
+the field to accept **only** raw instances of the class, preventing `nonfig`
+from transforming it into a nested configuration.
 
 ```python
 from nonfig import Leaf
@@ -392,23 +417,25 @@ class Processor:
 ```
 
 **Leaf vs. DEFAULT:**
+
 - **`DEFAULT`** is for **Composition**: It says "This is a sub-component; please
   auto-configure it using its own defaults."
 - **`Leaf[T]`** is for **Inversion of Control**: It says "This is an external
   dependency that I (the user) will provide as a pre-instantiated object."
 
-You should **not** use `Leaf[T] = DEFAULT`. They represent opposite intents: `Leaf`
-blocks the configuration transformation that `DEFAULT` specifically requests. This
-is now enforced at runtime with a `TypeError`.
+You should **not** use `Leaf[T] = DEFAULT`. They represent opposite intents:
+`Leaf` blocks the configuration transformation that `DEFAULT` specifically
+requests. This is now enforced at runtime with a `TypeError`.
 
 ### JAX, Flax & jaxtyping
 
 `nonfig` is designed for machine learning research:
+
 - **`jaxtyping`**: Preserves dimension metadata and works with `@jaxtyped`.
 - **Flax**: Supports `nn.Module` classes natively.
 - **Order**: Always place `@configurable` as the **outermost** decorator.
 
----
+______________________________________________________________________
 
 ## Tooling & CLI
 
@@ -446,6 +473,16 @@ autocompletion. Generate `.pyi` stubs for your entire project:
 nonfig-stubgen src/
 ```
 
+The generated stubs preserve keyword-only parameters and configurable methods.
+Run the command again whenever public signatures change. Generation is
+best-effort: a file with invalid Python is reported and skipped while other
+files continue, so read the error output in CI rather than treating the exit
+code as a syntax check.
+
+Config fields cannot be positional-only. `@configurable` reports those
+signatures immediately; use a small keyword-accepting wrapper when adapting such
+an API.
+
 ### Config Loaders
 
 Support for JSON, TOML, and YAML (requires `pyyaml`):
@@ -461,8 +498,8 @@ config = Model.Config(**config_data)
 
 ## Performance
 
-`nonfig` is optimized for high-performance ML loops. `Config.make()` uses a cached
-factory that is 70-80% faster than a standard Pydantic `model_validate`.
+`nonfig` is optimized for high-performance ML loops. `Config.make()` uses a
+cached factory that is 70-80% faster than a standard Pydantic `model_validate`.
 
 | Pattern | Latency | Note |
 | :--- | :--- | :--- |

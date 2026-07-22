@@ -131,6 +131,11 @@ class Network:
   ): ...
 ```
 
+Defaults follow the same contract as supplied values. They are validated once when
+`@configurable` runs, which makes a bad library default fail at the definition rather
+than much later in `.make()`. Annotate optional defaults honestly—for example,
+`Hyper[list[int] | None] = None` rather than `Hyper[list[int]] = None`.
+
 **Available constraints:** `Ge` (>=), `Gt` (>), `Le` (<=), `Lt` (<), `MinLen`, `MaxLen`, `MultipleOf`, `Pattern`.
 
 ### Suggested Search Metadata
@@ -174,6 +179,11 @@ In this example:
   consumers such as grid search, Optuna adapters, or config UIs.
 - `Literal[...]` fields are reported as categorical `choices` automatically.
 
+That last rule applies to every Config field, not only fields wrapped in `Hyper`.
+A plain `Literal["fast", "slow"]` is still a useful finite search domain. A bare
+`Hyper[int]`, on the other hand, gives search tooling no range or choices and is not
+included until constraints or suggested metadata provide a domain.
+
 ```python
 from nonfig import default_search_space
 
@@ -203,6 +213,11 @@ assert flat == {"optimizer__lr": 0.001}
 nested = unflatten_config({"optimizer__lr": 0.001})
 assert nested == {"optimizer": {"lr": 0.001}}
 ```
+
+Nested empty dictionaries and lists round-trip normally. The flattened notation is
+deliberately simple, so dictionary keys may not contain the chosen separator and a
+nested dictionary key may not be numeric; those spellings would be ambiguous with a
+nested path or list index and raise `ValueError`.
 
 ### Inheritance & Propagation
 
@@ -463,12 +478,13 @@ Always place `@configurable` as the **outermost** decorator for functions. This 
 # Correct: configurable is outer
 @configurable
 @jaxtyped(typechecker=beartype)
-def func(...): ...
+def func(value: int) -> int: ...
+
 
 # Incorrect: jaxtyped is outer (bypasses type checking in .make())
 @jaxtyped(typechecker=beartype)
 @configurable
-def func(...): ...
+def func(value: int) -> int: ...
 ```
 
 ### Flax Modules
@@ -548,6 +564,14 @@ nonfig-stubgen src/
 
 This tool scans your source code for `@configurable` decorators and generates matching type stubs.
 
+Keyword-only parameters and configurable instance, class, and static methods keep
+their owning signatures in the generated stub. Regenerate after changing public
+signatures, then run your type checker against code that imports the generated `.pyi`.
+
+Stub generation is best-effort across a directory. Files with syntax or constraint
+errors are reported and skipped while valid files are still generated; the command's
+success status therefore is not a replacement for a Python syntax check in CI.
+
 ## Serialization
 
 Configs are Pydantic models with full serialization support:
@@ -603,6 +627,11 @@ Place hyperparameters after `*` to make them keyword-only to avoid argument conf
 @configurable
 def train(data, *, epochs: Hyper[int] = 10, lr: Hyper[float] = 0.01): ...
 ```
+
+Positional-only parameters cannot become Config fields because `.make()` materializes
+configuration by name. `@configurable` rejects that case immediately. When wrapping a
+positional-only API, add a small function that accepts the configurable values by
+keyword and forwards them positionally.
 
 ## Advanced Topics
 

@@ -80,7 +80,7 @@ def test_list_type_mismatch() -> None:
   """Test that wrong list element types fail validation."""
 
   @configurable
-  def process(values: Hyper[list[int]] = None) -> int:
+  def process(values: Hyper[list[int] | None] = None) -> int:
     if values is None:
       values = [1, 2, 3]
     return sum(values)
@@ -99,7 +99,7 @@ def test_dict_type_mismatch() -> None:
 
   @configurable
   def process(
-    mapping: Hyper[dict[str, int]] = None,
+    mapping: Hyper[dict[str, int] | None] = None,
   ) -> int:
     if mapping is None:
       mapping = {"a": 1}
@@ -153,7 +153,7 @@ def test_list_coercion_from_tuple() -> None:
   """Test that tuples are coerced to lists."""
 
   @configurable
-  def process(values: Hyper[list[int]] = None) -> int:
+  def process(values: Hyper[list[int] | None] = None) -> int:
     if values is None:
       values = [1, 2, 3]
     return sum(values)

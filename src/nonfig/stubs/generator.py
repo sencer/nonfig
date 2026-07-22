@@ -243,6 +243,25 @@ def _format_signature_params(first_param: str, params: list[str]) -> str:
   return f"{first_param}, {', '.join(params)}"
 
 
+def _mark_keyword_only(
+  params: list[tuple[str, str]], keyword_only: set[str]
+) -> list[str]:
+  result: list[str] = []
+  marked = False
+  for name, rendered in params:
+    if name in keyword_only and not marked:
+      result.append("*")
+      marked = True
+    result.append(rendered)
+  return result
+
+
+def _stub_stem(info: ConfigurableInfo) -> str:
+  if info.owner is None:
+    return info.name
+  return f"{info.owner.replace('.', '_')}_{info.name}"
+
+
 # Primitive types that should NOT be transformed to .Config
 _PRIMITIVE_TYPES = frozenset({
   "int",
@@ -713,6 +732,7 @@ def _generate_config_class(
     #   ParamSpec cannot solve this: there is no "partial ParamSpec" in Python's type system.
     strict_params: list[str] = []
     optional_params: list[str] = []
+    has_required_params = False
     for param in info.params:
       config_type = _transform_to_config_type(
         param.type_annotation,
@@ -721,17 +741,21 @@ def _generate_config_class(
         configurable_names=configurable_names,
       )
       default_str = _format_default(param.default_value)
+      has_required_params |= not default_str
       strict_params.append(f"{param.name}: {config_type}{default_str}")
       optional_params.append(f"{param.name}: {config_type} = ...")
 
     strict_sig = ", ".join(strict_params)
     optional_sig = ", ".join(optional_params)
 
-    lines.append("        @overload")
-    lines.append(f"        def __init__(self, *, {strict_sig}) -> None: ...")
-    lines.append("        @overload")
-    lines.append(f"        def __init__(self, *, {optional_sig}) -> None: ...")
-    lines.append("        def __init__(self, **_kwargs: Any) -> None: ...")
+    if not has_required_params:
+      lines.append(f"        def __init__(self, *, {strict_sig}) -> None: ...")
+    else:
+      lines.append("        @overload")
+      lines.append(f"        def __init__(self, *, {strict_sig}) -> None: ...")
+      lines.append("        @overload")
+      lines.append(f"        def __init__(self, *, {optional_sig}) -> None: ...")
+      lines.append("        def __init__(self, **_kwargs: Any) -> None: ...")
 
     # Add docstring to __init__ to prevent fallback to BaseModel.__init__ docstring
     if doc_section:
@@ -784,7 +808,7 @@ def _generate_class_stub(
 
   # __init__ signature
   if info.params:
-    init_params: list[str] = []
+    init_params: list[tuple[str, str]] = []
     for param in info.params:
       config_type = _transform_to_config_type(
         param.type_annotation,
@@ -793,8 +817,8 @@ def _generate_class_stub(
         configurable_names=configurable_names,
       )
       default_str = _format_default(param.default_value)
-      init_params.append(f"{param.name}: {config_type}{default_str}")
-    init_sig = ", ".join(init_params)
+      init_params.append((param.name, f"{param.name}: {config_type}{default_str}"))
+    init_sig = ", ".join(_mark_keyword_only(init_params, info.keyword_only))
     lines.append(f"    def __init__(self, {init_sig}) -> None: ...")
   else:
     lines.append("    def __init__(self) -> None: ...")
@@ -816,9 +840,10 @@ def _generate_function_stub(
 ) -> str:
   """Generate stub for a @configurable decorated function."""
   lines: list[str] = []
+  stem = _stub_stem(info)
 
   # Generate the BoundFunction Protocol
-  lines.append(f"class _{info.name}_Bound(Protocol):  # noqa: N801")
+  lines.append(f"class _{stem}_Bound(Protocol):  # noqa: N801")
   lines.append('    """Bound function with hyperparameters as attributes."""')
 
   for param in info.params:
@@ -831,19 +856,23 @@ def _generate_function_stub(
     lines.append("    @property")
     lines.append(f"    def {param.name}(self) -> {config_type}: ...")
 
-  call_params: list[str] = []
+  call_params: list[tuple[str, str]] = []
+  if info.receiver_type:
+    call_params.append(("instance", f"instance: {info.receiver_type}"))
   for name, type_ann, default in info.call_params:
     if default:
-      call_params.append(f"{name}: {type_ann} = ...")
+      call_params.append((name, f"{name}: {type_ann} = ..."))
     else:
-      call_params.append(f"{name}: {type_ann}")
-  call_sig = _format_signature_params("self", call_params)
+      call_params.append((name, f"{name}: {type_ann}"))
+  call_sig = _format_signature_params(
+    "self", _mark_keyword_only(call_params, info.keyword_only)
+  )
   lines.append(f"    def __call__({call_sig}) -> {info.return_type}: ...")
 
   lines.append("")
 
   # Generate the ConfigDict
-  config_dict_name = f"_{info.name}_ConfigDict"
+  config_dict_name = f"_{stem}_ConfigDict"
   lines.append(
     _generate_config_dict(
       info,
@@ -857,9 +886,7 @@ def _generate_function_stub(
   lines.append("")
 
   # Generate Config class
-  lines.append(
-    f"class _{info.name}_Config(_NCMakeableModel[_{info.name}_Bound]):  # noqa: N801"
-  )
+  lines.append(f"class _{stem}_Config(_NCMakeableModel[_{stem}_Bound]):  # noqa: N801")
 
   doc_section = _generate_params_doc_section(
     info.params, aliases=aliases, configurable_names=configurable_names
@@ -907,15 +934,16 @@ def _generate_function_stub(
       )
 
     lines.append("    @override")
-    lines.append(f"    def make(self) -> _{info.name}_Bound: ...")
+    lines.append(f"    def make(self) -> _{stem}_Bound: ...")
 
   lines.append("")
+  wrapper_start = len(lines)
 
   # Generate the function wrapper as a CLASS matching the runtime behavior
   # of type[ConfigurableFunc] but with specific attributes.
   lines.append(f"class {info.name}:  # noqa: N801")
-  lines.append(f"    Type = _{info.name}_Bound")
-  lines.append(f"    Config = _{info.name}_Config")
+  lines.append(f"    Type = _{stem}_Bound")
+  lines.append(f"    Config = _{stem}_Config")
   lines.append(f"    ConfigDict = {config_dict_name}")
 
   # Expose default hyperparameters as CLASS attributes
@@ -930,12 +958,12 @@ def _generate_function_stub(
       lines.append(f"    {param.name}: ClassVar[{config_type}]")
 
   # __new__ to handle call behavior
-  all_params: list[str] = []
+  all_params: list[tuple[str, str]] = []
   for name, type_ann, default in info.call_params:
     if default:
-      all_params.append(f"{name}: {type_ann} = ...")
+      all_params.append((name, f"{name}: {type_ann} = ..."))
     else:
-      all_params.append(f"{name}: {type_ann}")
+      all_params.append((name, f"{name}: {type_ann}"))
   for param in info.params:
     config_type = _transform_to_config_type(
       param.type_annotation,
@@ -944,11 +972,57 @@ def _generate_function_stub(
       configurable_names=configurable_names,
     )
     default_str = _format_default(param.default_value)
-    all_params.append(f"{param.name}: {config_type}{default_str}")
+    all_params.append((param.name, f"{param.name}: {config_type}{default_str}"))
 
-  new_sig = _format_signature_params("cls", all_params)
+  new_sig = _format_signature_params(
+    "cls", _mark_keyword_only(all_params, info.keyword_only)
+  )
   lines.append(f"    def __new__({new_sig}) -> {info.return_type}: ...")
 
+  if info.owner is not None:
+    lines = lines[:wrapper_start]
+  return "\n".join(lines)
+
+
+def _generate_method_wrapper(
+  info: ConfigurableInfo, aliases: set[str], configurable_names: set[str]
+) -> str:
+  """Generate the callable class nested under a method's owning class."""
+  stem = _stub_stem(info)
+  lines = [
+    f"class {info.name}:",
+    f"    Type = _{stem}_Bound",
+    f"    Config = _{stem}_Config",
+    f"    ConfigDict = _{stem}_ConfigDict",
+  ]
+  for param in info.params:
+    if param.default_value is not None:
+      config_type = _transform_to_config_type(
+        param.type_annotation,
+        aliases,
+        is_leaf=param.is_leaf,
+        configurable_names=configurable_names,
+      )
+      lines.append(f"    {param.name}: ClassVar[{config_type}]")
+
+  all_params: list[tuple[str, str]] = []
+  for name, type_ann, default in info.call_params:
+    rendered = f"{name}: {type_ann}" + (" = ..." if default else "")
+    all_params.append((name, rendered))
+  for param in info.params:
+    config_type = _transform_to_config_type(
+      param.type_annotation,
+      aliases,
+      is_leaf=param.is_leaf,
+      configurable_names=configurable_names,
+    )
+    rendered = f"{param.name}: {config_type}{_format_default(param.default_value)}"
+    all_params.append((param.name, rendered))
+
+  signature = _format_signature_params(
+    "cls", _mark_keyword_only(all_params, info.keyword_only)
+  )
+  lines.append(f"    def __new__({signature}) -> {info.return_type}: ...")
   return "\n".join(lines)
 
 
@@ -998,8 +1072,16 @@ def _is_allowed_decorator(node: ast.expr, allowed_names: set[str]) -> bool:
   return False
 
 
-def _generate_non_configurable_class_stub(node: ast.ClassDef) -> str:
+def _generate_non_configurable_class_stub(
+  node: ast.ClassDef,
+  method_infos: dict[str, ConfigurableInfo] | None = None,
+  aliases: set[str] | None = None,
+  configurable_names: set[str] | None = None,
+) -> str:
   """Generate a stub for a non-configurable class."""
+  method_infos = method_infos or {}
+  aliases = aliases or set()
+  configurable_names = configurable_names or set()
   # Common class decorators that affect typing/structure
   allowed_class_decorators = {
     "dataclass",
@@ -1014,6 +1096,12 @@ def _generate_non_configurable_class_stub(node: ast.ClassDef) -> str:
   stub_body: list[ast.stmt] = []
   for item in node.body:
     if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+      if item.name in method_infos:
+        method_stub = _generate_method_wrapper(
+          method_infos[item.name], aliases, configurable_names
+        )
+        stub_body.append(ast.parse(method_stub).body[0])
+        continue
       # Filter decorators to keep only standard ones in stubs
       allowed_decorators = {
         "property",
@@ -1098,6 +1186,7 @@ def _generate_non_configurable_class_stub(node: ast.ClassDef) -> str:
 def _extract_public_items(
   tree: ast.Module,
   configurable_names: set[str],
+  infos: list[ConfigurableInfo],
   aliases: set[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
   """Extract all public (non-configurable) items from source.
@@ -1111,13 +1200,24 @@ def _extract_public_items(
   class_stubs: list[str] = []
   function_stubs: list[str] = []
   constant_stubs: list[str] = []
+  methods_by_owner: dict[str, dict[str, ConfigurableInfo]] = {}
+  for info in infos:
+    if info.owner is not None:
+      methods_by_owner.setdefault(info.owner, {})[info.name] = info
 
   for node in tree.body:
     # Skip private items
     if isinstance(node, ast.ClassDef):
       if node.name.startswith("_") or node.name in configurable_names:
         continue
-      class_stubs.append(_generate_non_configurable_class_stub(node))
+      class_stubs.append(
+        _generate_non_configurable_class_stub(
+          node,
+          methods_by_owner.get(node.name),
+          aliases,
+          configurable_names,
+        )
+      )
 
     elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
       # Skip private and configurable functions
@@ -1373,12 +1473,12 @@ def generate_stub_content(
   source = source_path.read_text(encoding="utf-8")
   tree = ast.parse(source)
 
-  configurable_names = {info.name for info in infos}
+  configurable_names = {info.name for info in infos if info.owner is None}
   wrapped_names = {info.name for info in infos if info.is_wrapped}
   transform_aliases = aliases | wrapped_names
 
   public_classes, public_funcs, public_constants = _extract_public_items(
-    tree, configurable_names, aliases
+    tree, configurable_names, infos, aliases
   )
 
   if not infos and not public_classes and not public_funcs and not public_constants:

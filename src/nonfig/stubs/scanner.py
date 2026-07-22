@@ -33,6 +33,9 @@ class ConfigurableInfo:
   return_type: str = "Any"
   docstring: str | None = None
   is_wrapped: bool = False
+  owner: str | None = None
+  receiver_type: str | None = None
+  keyword_only: set[str] = field(default_factory=set)
 
 
 def _is_configurable_decorator(node: ast.expr, aliases: set[str]) -> bool:
@@ -314,10 +317,11 @@ def _is_implicit_hyper_default(
   )
 
 
-def _scan_function(
+def _scan_function(  # noqa: PLR0914
   node: ast.FunctionDef | ast.AsyncFunctionDef,
   configurable_aliases: set[str],
   config_names: set[str] | None = None,
+  owner: str | None = None,
 ) -> ConfigurableInfo | None:
   """Scan a function for @configurable decorator."""
   has_configurable = any(
@@ -329,20 +333,35 @@ def _scan_function(
   params: list[HyperParam] = []
   call_params: list[tuple[str, str, str | None]] = []
 
-  # Skip self/cls
-  args_to_check = node.args.args
-  if args_to_check and args_to_check[0].arg in ("self", "cls"):
-    args_to_check = args_to_check[1:]
-
-  # Build defaults mapping (defaults align to the end of args)
+  # Positional defaults align to the end of posonlyargs + args.
+  positional_args = [*node.args.posonlyargs, *node.args.args]
   num_defaults = len(node.args.defaults)
-  num_args = len(args_to_check)
+  num_args = len(positional_args)
   defaults_offset = num_args - num_defaults
+  args_to_check = [
+    (
+      arg,
+      node.args.defaults[i - defaults_offset] if i >= defaults_offset else None,
+      False,
+    )
+    for i, arg in enumerate(positional_args)
+  ]
+  args_to_check.extend(
+    (arg, default, True)
+    for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True)
+  )
 
-  for i, arg in enumerate(args_to_check):
+  receiver_type: str | None = None
+  if args_to_check and args_to_check[0][0].arg in ("self", "cls"):
+    receiver = args_to_check.pop(0)[0].arg
+    if owner:
+      receiver_type = owner if receiver == "self" else f"type[{owner}]"
+
+  keyword_only: set[str] = set()
+  for arg, default, is_keyword_only in args_to_check:
     ann = arg.annotation
-    default_idx = i - defaults_offset
-    default = node.args.defaults[default_idx] if default_idx >= 0 else None
+    if is_keyword_only:
+      keyword_only.add(arg.arg)
 
     is_hyper = False
     known_config_names = config_names or set()
@@ -386,6 +405,9 @@ def _scan_function(
     call_params=call_params,
     return_type=return_type,
     docstring=ast.get_docstring(node),
+    owner=owner,
+    receiver_type=receiver_type,
+    keyword_only=keyword_only,
   )
 
 
@@ -401,6 +423,7 @@ def _scan_class(
     return None
 
   params: list[HyperParam] = []
+  keyword_only: set[str] = set()
 
   # Check for dataclass fields in class body
   for item in node.body:
@@ -444,19 +467,35 @@ def _scan_class(
   # Also check __init__ for regular classes
   for item in node.body:
     if isinstance(item, ast.FunctionDef) and item.name == "__init__":
-      args_to_check = item.args.args[1:]  # Skip self
+      positional_args = [*item.args.posonlyargs, *item.args.args]
       num_defaults = len(item.args.defaults)
-      num_args = len(args_to_check)
+      num_args = len(positional_args)
       defaults_offset = num_args - num_defaults
+      args_to_check = [
+        (
+          arg,
+          item.args.defaults[i - defaults_offset] if i >= defaults_offset else None,
+          False,
+        )
+        for i, arg in enumerate(positional_args)
+      ]
+      args_to_check.extend(
+        (arg, default, True)
+        for arg, default in zip(
+          item.args.kwonlyargs, item.args.kw_defaults, strict=True
+        )
+      )
+      if args_to_check and args_to_check[0][0].arg == "self":
+        args_to_check.pop(0)
 
-      for i, arg in enumerate(args_to_check):
+      for arg, default, is_keyword_only in args_to_check:
         # Skip if already found in class body
         if any(p.name == arg.arg for p in params):
           continue
 
         ann = arg.annotation
-        default_idx = i - defaults_offset
-        default = item.args.defaults[default_idx] if default_idx >= 0 else None
+        if is_keyword_only:
+          keyword_only.add(arg.arg)
         if ann and _is_hyper_annotation(ann):
           inner_type, is_leaf = _unwrap_hyper(ann)
           _extract_constraints_from_hyper(ann, arg.arg)
@@ -478,6 +517,7 @@ def _scan_class(
     params=params,
     return_type=node.name,
     docstring=ast.get_docstring(node),
+    keyword_only=keyword_only,
   )
 
 
@@ -759,8 +799,8 @@ def scan_module(path: Path) -> tuple[list[ConfigurableInfo], set[str]]:
   # Pass 2: Extract information for each configurable item (wrapped or decorated)
   results = _extract_wrapped_configs(tree, wrap_aliases)
 
-  # Pass 3: find decorated items (using config_names for implicit hyper detection)
-  for node in ast.walk(tree):
+  # Pass 3: find module items and direct class methods while preserving ownership.
+  for node in tree.body:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
       info = _scan_function(node, configurable_aliases, config_names)
       if info:
@@ -769,5 +809,12 @@ def scan_module(path: Path) -> tuple[list[ConfigurableInfo], set[str]]:
       info = _scan_class(node, configurable_aliases)
       if info:
         results.append(info)
+      for item in node.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+          method_info = _scan_function(
+            item, configurable_aliases, config_names, owner=node.name
+          )
+          if method_info:
+            results.append(method_info)
 
   return results, type_aliases

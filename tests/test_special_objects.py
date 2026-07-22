@@ -83,7 +83,7 @@ def test_set_as_hyper_parameter() -> None:
   """Test set as a Hyper parameter."""
 
   @configurable
-  def process(tags: Hyper[set[str]] = None) -> int:
+  def process(tags: Hyper[set[str] | None] = None) -> int:
     if tags is None:
       tags = {"default"}
     return len(tags)
@@ -183,7 +183,7 @@ def test_special_type_serialization() -> None:
   def process(
     mode: Hyper[str] = "a",
     path: Hyper[Path] = Path("/tmp"),
-    tags: Hyper[set[str]] = None,
+    tags: Hyper[set[str] | None] = None,
   ) -> str:
     if tags is None:
       tags = {"default"}

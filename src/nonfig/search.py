@@ -167,13 +167,30 @@ def flatten_config(
 
   def walk(prefix: str, item: Any) -> None:
     if isinstance(item, MakeableModel | dict):
-      for key, val in _as_mapping(item).items():
-        path = f"{prefix}{sep}{key}" if prefix else str(key)
+      mapping = _as_mapping(item)
+      if not mapping and prefix:
+        result[prefix] = {}
+        return
+      for key, val in mapping.items():
+        key_str = str(key)
+        if sep in key_str:
+          raise ValueError(
+            f"Dictionary key {key_str!r} contains the flatten separator {sep!r}"
+          )
+        if prefix and key_str.isdigit():
+          raise ValueError(
+            f"Nested numeric dictionary key {key_str!r} is ambiguous with a list index"
+          )
+        path = f"{prefix}{sep}{key_str}" if prefix else key_str
         walk(path, val)
       return
 
     if isinstance(item, list | tuple):
-      for index, val in enumerate(cast("list[Any] | tuple[Any, ...]", item)):
+      sequence = cast("list[Any] | tuple[Any, ...]", item)
+      if not sequence and prefix:
+        result[prefix] = []
+        return
+      for index, val in enumerate(sequence):
         path = f"{prefix}{sep}{index}" if prefix else str(index)
         walk(path, val)
       return

@@ -197,7 +197,7 @@ class OuterModel:
   def __init__(
     self,
     multiplier: Hyper[float] = 1.0,
-    inner: Hyper[InnerModel.Config] = None,
+    inner: Hyper[InnerModel.Config | None] = None,
   ):
     super().__init__()
     self.multiplier = multiplier
