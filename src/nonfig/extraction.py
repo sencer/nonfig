@@ -14,9 +14,13 @@ from contextvars import ContextVar, Token
 import dataclasses
 import functools
 import inspect
+import sys
+from types import UnionType
 from typing import (
   Annotated,
   Any,
+  TypeVar,
+  Union,
   cast,
   get_args,
   get_origin,
@@ -781,7 +785,195 @@ def get_type_hints_safe(obj: Any) -> dict[str, Any]:
     return getattr(obj, "__annotations__", {})
 
 
-def extract_class_params(cls: type[Any]) -> dict[str, tuple[Any, FieldInfo]]:
+def _class_type_params(cls: type[Any]) -> tuple[Any, ...]:
+  """Return type parameters declared directly by *cls*."""
+  params = cls.__dict__.get("__type_params__", ())
+  if params:
+    return tuple(params)
+  return tuple(cls.__dict__.get("__parameters__", ()))
+
+
+def _substitute_typevars(annotation: Any, bindings: dict[Any, Any]) -> Any:
+  """Recursively apply TypeVar bindings using public typing APIs."""
+  try:
+    if annotation in bindings:
+      return bindings[annotation]
+  except TypeError:
+    pass
+
+  origin = get_origin(annotation)
+  if origin is None:
+    return annotation
+
+  original_args = get_args(annotation)
+  if origin is Annotated:
+    return Annotated[
+      _substitute_typevars(original_args[0], bindings), *original_args[1:]
+    ]
+
+  if origin is Callable:
+    if not original_args:
+      return annotation
+    if original_args[0] is ...:
+      return Callable[..., _substitute_typevars(original_args[-1], bindings)]
+    raw_params = (
+      original_args[0]
+      if len(original_args) == 2 and isinstance(original_args[0], list)
+      else original_args[:-1]
+    )
+    params = [_substitute_typevars(arg, bindings) for arg in raw_params]
+    result = _substitute_typevars(original_args[-1], bindings)
+    return cast("Any", Callable)[params, result]
+
+  args = tuple(_substitute_typevars(arg, bindings) for arg in original_args)
+  if origin in (Union, UnionType):
+    result = args[0]
+    for arg in args[1:]:
+      result |= arg
+    return result
+
+  try:
+    return origin[args[0] if len(args) == 1 else args]
+  except (AttributeError, TypeError) as error:
+    raise TypeError(
+      f"Cannot reconstruct generic annotation {annotation!r} "
+      + f"after applying bindings {bindings!r}"
+    ) from error
+
+
+def _unresolved_typevars(annotation: Any) -> tuple[Any, ...]:
+  found: list[Any] = []
+
+  def visit(value: Any) -> None:
+    if isinstance(value, TypeVar):
+      if value not in found:
+        found.append(value)
+      return
+    for arg in get_args(value):
+      visit(arg)
+
+  visit(annotation)
+  return tuple(found)
+
+
+@functools.lru_cache(maxsize=256)
+def _resolve_generic_bindings(cls: type[Any]) -> dict[Any, Any]:
+  """Resolve TypeVars along every actual inheritance edge."""
+  bindings: dict[Any, Any] = {}
+
+  def bind(param: Any, value: Any, origin: type[Any]) -> None:
+    previous = bindings.get(param)
+    if previous is not None and previous != value:
+      name = getattr(origin, "__qualname__", origin.__name__)
+      raise TypeError(
+        f"Conflicting generic bindings for {name}.{param}: "
+        + f"{previous!r} vs {value!r}"
+      )
+    bindings[param] = value
+
+  def walk(current: type[Any], inherited: dict[Any, Any]) -> None:
+    aliases = current.__dict__.get("__orig_bases__", ())
+    for base in current.__bases__:
+      alias = next(
+        (
+          candidate
+          for candidate in aliases
+          if (get_origin(candidate) or candidate) is base
+        ),
+        base,
+      )
+      local = dict(inherited)
+      params = _class_type_params(base)
+      args = get_args(alias)
+      if not params:
+        walk(base, local)
+        continue
+      if not args:
+        walk(base, local)
+        continue
+      if args and len(args) != len(params):
+        raise TypeError(
+          f"Cannot bind generic base {base.__qualname__}: "
+          + f"expected {len(params)} type arguments, got {len(args)}"
+        )
+      for param, arg in zip(params, args, strict=True):
+        resolved = _substitute_typevars(_resolve_edge_argument(arg, current), inherited)
+        bind(param, resolved, base)
+        local[param] = resolved
+      walk(base, local)
+
+  walk(cls, {})
+  return bindings
+
+
+def _typing_namespaces(owner: type[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+  module = sys.modules.get(owner.__module__)
+  globalns = dict(vars(module)) if module is not None else {}
+  from nonfig.typedefs import Hyper, Leaf, Overrides
+
+  globalns.setdefault("Hyper", Hyper)
+  globalns.setdefault("Leaf", Leaf)
+  globalns.setdefault("Overrides", Overrides)
+  localns = dict(vars(owner))
+  localns.setdefault(owner.__name__, owner)
+  localns.update({
+    getattr(param, "__name__", str(param)): param for param in _class_type_params(owner)
+  })
+  return globalns, localns
+
+
+def _resolve_edge_argument(annotation: Any, owner: type[Any]) -> Any:
+  """Resolve a generic base argument where its inheritance edge was declared."""
+  globalns, localns = _typing_namespaces(owner)
+
+  class EdgeAnnotation:
+    __annotations__ = {"value": annotation}
+
+  try:
+    return get_type_hints(
+      EdgeAnnotation,
+      globalns=globalns,
+      localns=localns,
+      include_extras=True,
+    )["value"]
+  except Exception as error:
+    raise TypeError(
+      f"Cannot resolve generic base argument {annotation!r} declared by "
+      + f"{owner.__qualname__}: {error}"
+    ) from error
+
+
+def _owner_type_hints(owner: type[Any], obj: Any) -> dict[str, Any]:
+  globalns, localns = _typing_namespaces(owner)
+  try:
+    return get_type_hints(
+      obj,
+      globalns=globalns,
+      localns=localns,
+      include_extras=True,
+    )
+  except Exception as error:
+    annotations = getattr(obj, "__annotations__", {})
+    if _class_type_params(owner) and any(
+      isinstance(value, str) for value in annotations.values()
+    ):
+      raise TypeError(
+        f"Cannot resolve annotations for generic class {owner.__qualname__}: {error}"
+      ) from error
+    return annotations
+
+
+def _init_owner(cls: type[Any]) -> type[Any]:
+  init = cls.__init__
+  return next(
+    (base for base in cls.mro() if base.__dict__.get("__init__") is init), cls
+  )
+
+
+def extract_class_params(
+  cls: type[Any],
+  unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, tuple[Any, FieldInfo]]:
   """
   Extract config parameters from a class or dataclass.
 
@@ -789,23 +981,40 @@ def extract_class_params(cls: type[Any]) -> dict[str, tuple[Any, FieldInfo]]:
   For regular classes: uses __init__ signature
   """
   if dataclasses.is_dataclass(cls):
-    return _extract_dataclass_params(cls, cls.__name__)
-  return _extract_init_params(cls, cls.__name__)
+    return _extract_dataclass_params(cls, cls.__name__, unresolved_defaults)
+  return _extract_init_params(cls, cls.__name__, unresolved_defaults)
 
 
 def _extract_dataclass_params(
-  cls: type, class_name: str
+  cls: type,
+  class_name: str,
+  unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, tuple[Any, FieldInfo]]:
   """Extract parameters from a dataclass."""
   params: dict[str, tuple[Any, FieldInfo]] = {}
-  hints = get_type_hints_safe(cls)
+  bindings = _resolve_generic_bindings(cls)
+  hints: dict[str, Any] = {}
+  for owner in reversed(cls.mro()):
+    if owner is object or not inspect.get_annotations(owner, eval_str=False):
+      continue
+    hints.update(_owner_type_hints(owner, owner))
 
   for field in dataclasses.fields(cls):
     # Skip non-init fields
     if not field.init:
       continue
 
-    field_type = hints.get(field.name, field.type)
+    field_type = _substitute_typevars(hints.get(field.name, field.type), bindings)
+    unresolved = _unresolved_typevars(field_type)
+    if (
+      unresolved
+      and not _class_type_params(cls)
+      and not cls.__dict__.get("__nonfig_specialized__")
+    ):
+      names = ", ".join(str(param) for param in unresolved)
+      raise TypeError(
+        f"Generic binding for {cls.__qualname__}.{field.name} remains unresolved: {names}"
+      )
     inner_type, constraints, is_leaf, overrides = unwrap_hyper(field_type)
 
     # Determine default value
@@ -818,6 +1027,11 @@ def _extract_dataclass_params(
     else:
       default = inspect.Parameter.empty
       default_factory = None
+
+    if isinstance(default, DefaultSentinel) and unresolved:
+      if unresolved_defaults is not None:
+        unresolved_defaults[field.name] = tuple(str(param) for param in unresolved)
+      default = inspect.Parameter.empty
 
     params[field.name] = create_field_info(
       field.name,
@@ -833,8 +1047,10 @@ def _extract_dataclass_params(
   return params
 
 
-def _extract_init_params(
-  cls: type, class_name: str
+def _extract_init_params(  # noqa: PLR0914
+  cls: type,
+  class_name: str,
+  unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, tuple[Any, FieldInfo]]:
   """Extract parameters from a class's __init__ method."""
   params: dict[str, tuple[Any, FieldInfo]] = {}
@@ -842,7 +1058,9 @@ def _extract_init_params(
   # Use getattr to get the correct (possibly inherited) __init__
   init_method = cls.__init__
   sig = inspect.signature(init_method)
-  hints = get_type_hints_safe(init_method)
+  owner = _init_owner(cls)
+  hints = _owner_type_hints(owner, init_method)
+  bindings = _resolve_generic_bindings(cls)
 
   has_kwargs = False
 
@@ -860,12 +1078,27 @@ def _extract_init_params(
       has_kwargs = True
       continue
 
-    field_type = hints.get(name, param.annotation)
+    field_type = _substitute_typevars(hints.get(name, param.annotation), bindings)
     if field_type is inspect.Parameter.empty:
       field_type = Any
 
+    unresolved = _unresolved_typevars(field_type)
+    if (
+      unresolved
+      and not _class_type_params(cls)
+      and not cls.__dict__.get("__nonfig_specialized__")
+    ):
+      names = ", ".join(str(type_param) for type_param in unresolved)
+      raise TypeError(
+        f"Generic binding for {cls.__qualname__}.{name} remains unresolved: {names}"
+      )
+
     inner_type, constraints, is_leaf, overrides = unwrap_hyper(field_type)
     default = param.default
+    if isinstance(default, DefaultSentinel) and unresolved:
+      if unresolved_defaults is not None:
+        unresolved_defaults[name] = tuple(str(type_param) for type_param in unresolved)
+      default = inspect.Parameter.empty
 
     params[name] = create_field_info(
       name,

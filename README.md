@@ -3,15 +3,12 @@
 ![CI](https://github.com/sencer/nonfig/actions/workflows/ci.yml/badge.svg)
 [![codecov](https://codecov.io/gh/sencer/nonfig/branch/master/graph/badge.svg)](https://app.codecov.io/github/sencer/nonfig)
 
-**Automatic Pydantic config generation from class and function signatures.**
+**Turn ordinary Python signatures into validated, composable configuration.**
 
-`nonfig` turns Python classes and selected function parameters into
-configurable, serializable, validated Pydantic models. It keeps configuration
-code-first: compose components with `DEFAULT`, mark tunable values with
-`Hyper[T]`, inspect search spaces, run scripts from editable JSON, and generate
-stubs for IDEs.
-
-## Quick Example
+`nonfig` generates Pydantic models from the classes and functions you already
+write. There is no second hierarchy of config classes to maintain, no YAML
+schema drifting away from the code, and no loss of type information when a
+configuration becomes an object.
 
 ```python
 from nonfig import DEFAULT, Ge, Hyper, configurable
@@ -19,444 +16,497 @@ from nonfig import DEFAULT, Ge, Hyper, configurable
 
 @configurable
 class Optimizer:
-  def __init__(self, lr: Hyper[float, Ge[0]] = 0.01, momentum: float = 0.9):
+  def __init__(self, lr: Hyper[float, Ge[0]] = 0.01):
     self.lr = lr
-    self.momentum = momentum
 
 
 @configurable
 class Model:
-  def __init__(
-    self,
-    hidden_size: int = 128,
-    optimizer: Optimizer = DEFAULT,  # Automatically transforms to Optimizer.Config
-  ):
-    self.hidden_size = hidden_size
+  def __init__(self, width: int = 128, optimizer: Optimizer = DEFAULT):
+    self.width = width
     self.optimizer = optimizer
 
 
-# Instantiate via Config
-config = Model.Config(hidden_size=256, optimizer={"lr": 0.001})
-model = config.make()  # Returns a Model instance with a real Optimizer
+config = Model.Config(width=256, optimizer={"lr": 0.001})
+
+assert config.model_dump() == {
+  "width": 256,
+  "optimizer": {"lr": 0.001},
+}
+
+model = config.make()
+assert isinstance(model, Model)
+assert isinstance(model.optimizer, Optimizer)
 ```
 
-## Installation
+That small example already gives you:
+
+- Pydantic validation and serialization;
+- recursive construction of real Python objects;
+- generated IDE and type-checker support;
+- a machine-readable hyperparameter search space;
+- JSON, TOML, YAML, and command-line workflows.
+
+## Install
+
+`nonfig` requires Python 3.12 or newer.
 
 ```bash
 pip install nonfig
-# Optional YAML support:
-pip install nonfig[yaml]
 ```
 
-## Core Concepts
+YAML support is optional:
 
-### Configuring Classes (Greedy)
+```bash
+pip install 'nonfig[yaml]'
+```
 
-When you apply `@configurable` to a class, `nonfig` captures **all** parameters
-from your `__init__` method (or dataclass fields) and generates a `.Config`
-class.
+## The three ideas
+
+Most `nonfig` programs use only three concepts:
+
+1. `@configurable` creates a nested `.Config` model.
+1. `DEFAULT` asks a nested component to build its default Config.
+1. `Hyper[T, ...]` marks a value as searchable and attaches constraints.
+
+The original class remains an ordinary class. You can instantiate it directly or
+go through its generated Config when you need validation, serialization,
+composition, or tooling.
 
 ```python
 @configurable
-class Model:
-  def __init__(self, layers: int = 3, dropout: float = 0.1):
-    self.layers = layers
-    self.dropout = dropout
+class Encoder:
+  def __init__(self, dimensions: int = 64, normalize: bool = True):
+    self.dimensions = dimensions
+    self.normalize = normalize
 
 
-# Direct instantiation still works as usual
-m = Model(layers=5)
+direct = Encoder(dimensions=128)
+configured = Encoder.Config(dimensions=128).make()
 
-# Config provides validation and serialization
-config = Model.Config(layers=10)
-m = config.make()  # Returns Model instance
+assert vars(direct) == vars(configured)
 ```
 
-### Configuring Functions (Selective)
-
-For functions, `@configurable` is **selective**. It only extracts parameters
-marked with `Hyper[T]`, `DEFAULT`, a Config object, or an annotation that is
-itself a Config type. Other parameters are treated as "runtime arguments" that
-must be passed when calling the configured function.
+Dataclasses work too. Keep `@configurable` outermost:
 
 ```python
-from nonfig import Gt, Hyper, configurable
+from dataclasses import dataclass
 
 
 @configurable
-def train(
-  dataset,  # Runtime argument (not in Config)
-  *,
-  epochs: Hyper[int, Gt[0]] = 10,  # Hyperparameter
-  lr: Hyper[float] = 0.01,  # Hyperparameter
-):
-  print(f"Training for {epochs} epochs with lr={lr}")
+@dataclass
+class Dataset:
+  name: str = "train"
+  batch_size: int = 32
 
 
-# Create a configured version of the function
-trainer = train.Config(epochs=20).make()
-
-# Call it with runtime arguments
-trainer(my_dataset)  # Uses epochs=20, lr=0.01
+dataset = Dataset.Config(batch_size=64).make()
 ```
 
-### Nested Configuration & `DEFAULT`
-
-The power of `nonfig` lies in its ability to compose configurations. Any
-`@configurable` class used as a type hint is automatically transformed into a
-nested configuration. Use `DEFAULT` to automatically instantiate the nested
-config with its own defaults.
-
-```python
-@configurable
-class Trainer:
-  def __init__(self, optimizer: Optimizer = DEFAULT):
-    self.optimizer = optimizer
-
-
-# 'optimizer' can be passed as a dict, an Optimizer.Config, or an Optimizer instance
-config = Trainer.Config(optimizer={"lr": 0.0001})
-trainer = config.make()
-assert isinstance(trainer.optimizer, Optimizer)
-```
-
-### Deep Specialization (Bracket Syntax)
-
-You can specialize any `@configurable` class or function at runtime using
-bracket syntax. This creates a new specialized component with updated
-hyperparameters, allowing for easy "currying" of configurations and deep
-overrides.
-
-```python
-# Create a specialized Client that uses a specific SubA as its default module
-# This returns a new @configurable class!
-SpecializedClient = Client[{"module": SubA, "other": {"x": 42}}]
-
-# Instantiate the specialized configuration
-config = SpecializedClient.Config()
-instance = config.make()
-```
-
-Bracket syntax supports **recursive specialization** via nested dictionaries and
-works with functions through the `.Type` proxy:
-
-```python
-# Deep specialization of a nested hierarchy
-SpecAdapter = Adapter[{"manager": {"comp": ComponentA[{"x": 100}]}}]
-
-# Specialize a function's hyperparameters
-SpecProcess = process.Type[{"lr": 0.001}]
-```
-
-### Validation & Constraints
-
-Use `Hyper[T, ...]` to attach Pydantic-style constraints to your parameters.
-These are enforced whenever a `.Config` is created.
-
-Declared defaults are checked when `@configurable` runs, so an invalid default
-fails early instead of reaching `.make()`. If `None` is a real value, say so in
-the type: `Hyper[list[int] | None] = None`.
-
-```python
-from nonfig import Ge, Gt, Hyper, Le, MinLen, Pattern, configurable
-
-
-@configurable
-class Network:
-  def __init__(
-    self,
-    lr: Hyper[float, Gt[0]] = 0.01,
-    dropout: Hyper[float, Ge[0], Le[1]] = 0.5,
-    name: Hyper[str, MinLen[3], Pattern[r"^[A-Z]"]] = "Net",
-  ): ...
-```
-
-**Available constraints:** `Ge` (>=), `Gt` (>), `Le` (\<=), `Lt` (\<), `MinLen`,
-`MaxLen`, `MultipleOf`, `Pattern`.
-
-### Suggested Search Metadata
-
-Use `Suggested[...]` inside `Hyper[...]` for search-space hints that should
-**not** be enforced during Config validation. This lets you keep production
-validation broad while still giving optimizers or UI tools useful defaults.
-
-```python
-from typing import Literal
-
-from nonfig import Ge, Gt, Hyper, LogScale, Lt, MultipleOf, Powers, Suggested
-
-
-@configurable
-class Model:
-  def __init__(
-    self,
-    # Hard validation: x must be >= 0.
-    # Search hint: try values below 100 in steps of 5.
-    x: Hyper[int, Ge[0], Suggested[Lt[100], MultipleOf[5]]] = 10,
-    # Hard validation: lr must be positive.
-    # Search hints: sample logarithmically and consider powers of 10.
-    lr: Hyper[float, Gt[0], Suggested[LogScale, Powers[10, -5, -2]]] = 1e-3,
-    # Literal domains are inferred automatically as categorical choices.
-    method: Hyper[Literal["standard", "fibonacci", "woodie"]] = "standard",
-  ):
-    self.x = x
-    self.lr = lr
-    self.method = method
-```
-
-`default_search_space(Model.Config)` returns flattened `SearchParam` records
-with:
-
-- `metadata`: enforced `Hyper[...]` metadata such as `Ge[0]`.
-- `suggested`: non-enforced metadata wrapped by `Suggested[...]`.
-- `choices`: finite categorical values inferred from `Literal[...]`.
-
-Any `Literal[...]` Config field is categorical, even without `Hyper`.
-Conversely, a bare `Hyper[int]` has no range or choices to search, so it is
-omitted until you add constraints, `Suggested[...]`, or a `Literal[...]` domain.
-
-`Powers[10, -5, -2].values` expands to `(1e-5, 1e-4, 1e-3, 1e-2)`. Use
-`LogScale[2]` when a specific logarithm base is useful; bare `LogScale` is the
-default log-scale marker.
-
-### Flattened Configs
-
-`flatten_config` and `unflatten_config` convert nested config data to and from
-separator-based keys. The default separator is `__`.
-
-```python
-from nonfig import flatten_config, unflatten_config
-
-flat = flatten_config({"optimizer": {"lr": 0.001}})
-assert flat == {"optimizer__lr": 0.001}
-
-nested = unflatten_config({"optimizer__lr": 0.001})
-assert nested == {"optimizer": {"lr": 0.001}}
-```
-
-Empty nested dictionaries and lists are preserved. Dictionary keys must not
-contain the separator, and nested numeric keys are rejected because they are
-indistinguishable from list indexes in the flat form.
-
-______________________________________________________________________
-
-## Features
-
-### Inheritance & Smart Propagation
-
-`nonfig` supports automatic inheritance.
-
-- For **dataclasses**, inheritance works natively out of the box.
-- For **standard classes**, if a subclass includes `**kwargs` in its `__init__`,
-  it automatically inherits all configurable parameters from all its parent
-  classes by seamlessly walking the MRO.
-
-```python
-@configurable
-class Base:
-  def __init__(self, x: int = 1):
-    self.x = x
-
-
-class Sub(Base):
-  def __init__(self, y: int = 2, **kwargs):
-    super().__init__(**kwargs)
-    self.y = y
-
-
-# Sub.Config now has both 'x' and 'y'
-config = Sub.Config(x=10, y=20)
-```
-
-### Polymorphic Configurations
-
-When a `@configurable` container expects a base component, `nonfig` allows you
-to pass the `.Config` of any subclass. This enables standard object-oriented
-polymorphism to work naturally with configuration objects.
-
-```python
-@configurable
-class BaseComponent:
-  def __init__(self, val: int = 1):
-    self.val = val
-
-
-class SubComponent(BaseComponent):
-  def __init__(self, sub_val: int = 2, **kwargs):
-    super().__init__(**kwargs)
-    self.sub_val = sub_val
-
-
-@configurable
-class System:
-  # Accepts BaseComponent or its subclasses
-  def __init__(self, comp: BaseComponent = DEFAULT):
-    self.comp = comp
-
-
-# Naturally pass a SubComponent.Config where a BaseComponent is expected!
-config = System.Config(comp=SubComponent.Config(val=10, sub_val=20))
-```
-
-### External Components (`wrap_external`)
-
-Make third-party classes (e.g., from JAX or Scikit-learn) configurable without
-modifying their code. `wrap_external` is greedy by default, capturing every
-supported parameter in the signature.
-
-```python
-from sklearn.cluster import KMeans
-from nonfig import DEFAULT, Ge, Hyper, configurable, wrap_external
-
-KMeansConfig = wrap_external(KMeans, overrides={"n_clusters": Hyper[int, Ge[1]]})
-
-
-@configurable
-class Experiment:
-  def __init__(self, clusterer: KMeansConfig = DEFAULT):
-    self.clusterer = clusterer
-
-
-experiment = Experiment.Config(
-  clusterer=KMeansConfig(n_clusters=8, random_state=0)
-).make()
-experiment.clusterer.fit(data)
-```
-
-### Function Type Proxies (`.Type`)
-
-When a `@configurable` function is used as a nested dependency, use `.Type` for
-the type hint to enable proper configuration nesting and IDE support.
-
-```python
-@configurable
-def preprocessor(data): ...
-
-
-@configurable
-class Pipeline:
-  """A pipeline with a nested configurable preprocessor."""
-
-  def __init__(self, prep: preprocessor.Type = DEFAULT):
-    self.prep = prep
-```
-
-### Overriding Nested Defaults
-
-You can override default parameters of nested configurations directly within the
-type annotation using the `Overrides` utility. This is particularly useful for
-setting different defaults for the same configurable component used in different
-contexts.
-
-**Validation:** Since `nonfig` uses `extra="forbid"`, all overrides (including
-those in constant dictionaries) are strictly validated against the target's
-signature. Misspelled keys will raise a `ValidationError` at decoration time.
+## Compose real object graphs
+
+Annotating one configurable class with another turns the nested field into a
+nested Config. `DEFAULT` constructs that Config from the component's own
+defaults.
 
 ```python
 from nonfig import Overrides
 
 
 @configurable
-class Strategy:
-  def __init__(
-    self,
-    # Sets default window to 100 specifically for the long MA
-    long_ma: Overrides[moving_average.Type, "window":100] = DEFAULT,
-    # Sets default window to 3 specifically for the short MA
-    short_ma: Overrides[moving_average.Type, "window":3] = DEFAULT,
-  ):
-    self.long_ma = long_ma
-    self.short_ma = short_ma
-```
-
-You can also provide a full dictionary of overrides directly:
-
-```python
-D = {"window": 100}
+class DataLoader:
+  def __init__(self, batch_size: int = 32, shuffle: bool = True):
+    self.batch_size = batch_size
+    self.shuffle = shuffle
 
 
 @configurable
-class Strategy:
-  # Injects the entire dictionary D as overrides for the moving average component
-  long_ma: Overrides[moving_average.Type, D] = DEFAULT
+class Trainer:
+  def __init__(
+    self,
+    epochs: int = 10,
+    loader: DataLoader = DEFAULT,
+    optimizer: Overrides[Optimizer, "lr":1e-3] = DEFAULT,
+  ):
+    self.epochs = epochs
+    self.loader = loader
+    self.optimizer = optimizer
+
+
+config = Trainer.Config(
+  epochs=50,
+  loader={"batch_size": 128},
+  optimizer=Optimizer.Config(lr=3e-4),  # An explicit nested Config also works.
+)
+
+trainer = config.make()
+assert trainer.loader.batch_size == 128
+assert trainer.optimizer.lr == 3e-4
 ```
 
-`Overrides` also supports multiple arguments, merging dictionaries, slice
-syntax, and even nested dictionaries to reach deeper into the configuration
-tree:
+A nested field accepts a dictionary, the component's Config, or an already
+constructed component. This makes Configs pleasant at file boundaries without
+forcing the rest of your application to know about configuration machinery.
+`Overrides` gives a nested component a context-specific default without fixing
+it permanently:
+
+```python
+default_config = Trainer.Config()
+assert default_config.optimizer.lr == 1e-3
+
+custom_config = Trainer.Config(optimizer={"lr": 0.1})
+assert custom_config.optimizer.lr == 0.1
+```
+
+Configs are ordinary Pydantic models:
+
+```python
+json_text = config.model_dump_json(indent=2)
+same_config = Trainer.Config.model_validate_json(json_text)
+
+assert same_config.model_dump() == config.model_dump()
+```
+
+## Validate once, search intentionally
+
+`Hyper` uses normal Python types plus reusable Pydantic-style constraints.
+Invalid defaults fail when the class is decorated; invalid inputs fail when a
+Config is created.
+
+```python
+from typing import Literal
+
+from nonfig import Gt, Le, LogScale, Powers, Suggested
+
+
+@configurable
+class Training:
+  def __init__(
+    self,
+    epochs: Hyper[int, Gt[0], Le[10_000]] = 100,
+    lr: Hyper[
+      float,
+      Gt[0],
+      Suggested[LogScale, Powers[10, -5, -2]],
+    ] = 1e-3,
+    schedule: Hyper[Literal["constant", "cosine"]] = "cosine",
+  ):
+    self.epochs = epochs
+    self.lr = lr
+    self.schedule = schedule
+```
+
+Hard constraints are validated. `Suggested[...]` metadata guides an optimizer or
+UI without narrowing what production configuration may accept.
+
+```python
+from nonfig import default_search_space
+
+
+space = default_search_space(Training.Config)
+
+assert set(space) == {"epochs", "lr", "schedule"}
+assert space["schedule"].choices == ("constant", "cosine")
+assert space["lr"].suggested == (
+  LogScale,
+  Powers[10, -5, -2],
+)
+```
+
+Available constraints include `Ge`, `Gt`, `Le`, `Lt`, `MinLen`, `MaxLen`,
+`MultipleOf`, and `Pattern`. Literal fields automatically become categorical
+search choices.
+
+## Configure functions without capturing runtime data
+
+Classes are greedy: every constructor field belongs to their Config. Functions
+are selective: only parameters marked with `Hyper`, `DEFAULT`, a Config, or a
+configurable type become configuration. Everything else remains a call-time
+argument.
 
 ```python
 @configurable
-class ComplexStrategy:
-  def __init__(
-    self,
-    # Merges dictionary, slice syntax, and nested dictionary
-    ma: Overrides[
-      nested_ma.Type, {"other": 10}, "window":50, "sub_component" : {"param": 1.0}
-    ] = DEFAULT,
-  ):
-    self.ma = ma
+def evaluate(
+  samples: list[float],
+  *,
+  threshold: Hyper[float, Ge[0], Le[1]] = 0.5,
+) -> list[bool]:
+  return [sample >= threshold for sample in samples]
+
+
+strict_evaluator = evaluate.Config(threshold=0.8).make()
+
+assert strict_evaluator([0.2, 0.8, 0.9]) == [False, True, True]
 ```
 
-### Leaf Markers
+Configurable functions can themselves be nested dependencies. Use `.Type` in the
+annotation:
 
-Use `Leaf[T]` to disable "Config magic" for a specific parameter. This forces
-the field to accept **only** raw instances of the class, preventing `nonfig`
-from transforming it into a nested configuration.
+```python
+@configurable
+def normalize(value: float, *, scale: Hyper[float] = 1.0) -> float:
+  return value * scale
+
+
+@configurable
+class Pipeline:
+  def __init__(self, transform: normalize.Type = DEFAULT):
+    self.transform = transform
+
+
+pipeline = Pipeline.Config(transform={"scale": 2.0}).make()
+assert pipeline.transform(3.0) == 6.0
+```
+
+## Reusable specialization: types versus topology
+
+There are two complementary ways to build reusable configurations. The rule is
+simple:
+
+- specialize **generic types through inheritance**;
+- specialize **component topology with dictionaries**.
+
+### Fix a generic type with a named child
+
+When a class is genuinely generic, create a field-preserving child. The child
+gets its own Config with concrete runtime validation and concrete generated
+stubs.
+
+```python
+from pydantic import ValidationError
+
+
+@configurable
+class Box[T]:
+  def __init__(self, value: T | None = None):
+    self.value = value
+
+
+class IntBox(Box[int]):
+  pass
+
+
+box = IntBox.Config(value=3).make()
+assert type(box) is IntBox
+
+try:
+  IntBox.Config(value="three")
+except ValidationError:
+  pass
+else:
+  raise AssertionError("IntBox accepted a string")
+```
+
+This works through multiple inheritance levels, with dataclasses, with legacy
+`Generic[T]`, and inside annotations such as `list[T]`, unions, tuples, and
+callables.
+
+An open generic may use `DEFAULT`, but the default is not selected until a named
+child binds its type:
+
+```python
+@configurable
+class Component:
+  def __init__(self, size: int = 1):
+    self.size = size
+
+
+@configurable
+class Holder[T]:
+  def __init__(self, value: T = DEFAULT):
+    self.value = value
+
+
+class ComponentHolder(Holder[Component]):
+  pass
+
+
+holder = ComponentHolder.Config().make()
+assert isinstance(holder.value, Component)
+```
+
+Generic children are currently field-preserving. Adding methods is fine, but a
+child that replaces `__init__` cannot have its new Config fields represented
+soundly in static stubs; stub generation emits a warning.
+
+### Describe a component graph with a dictionary
+
+Topology specialization chooses which configurable components occupy which roles
+while leaving the components' own parameters configurable.
+
+```python
+@configurable
+class BaseOptimizer:
+  def __init__(self, lr: float = 0.01):
+    self.lr = lr
+
+
+@configurable
+class Adam(BaseOptimizer):
+  def __init__(self, beta: float = 0.9, **kwargs):
+    super().__init__(**kwargs)
+    self.beta = beta
+
+
+@configurable
+class Experiment:
+  def __init__(self, optimizer: BaseOptimizer = DEFAULT, steps: int = 100):
+    self.optimizer = optimizer
+    self.steps = steps
+
+
+AdamExperiment = Experiment[{"optimizer": Adam}]
+
+config = AdamExperiment.Config(optimizer={"lr": 3e-4, "beta": 0.95})
+experiment = config.make()
+
+assert isinstance(experiment.optimizer, Adam)
+assert experiment.optimizer.lr == 3e-4
+```
+
+Overrides may be nested, so a compact declaration can name an entire reusable
+application topology:
+
+```python
+FastAdamExperiment = Experiment[
+  {
+    "optimizer": Adam[{"lr": 1e-3}],
+    "steps": 20,
+  }
+]
+
+experiment = FastAdamExperiment.Config().make()
+```
+
+### Combine them at a named boundary
+
+If a topology contains a specialized generic, put the named child in the
+dictionary:
+
+```python
+@configurable
+class BoxPipeline:
+  def __init__(self, box: object | None = None):
+    self.box = box
+
+
+IntPipeline = BoxPipeline[{"box": IntBox}]
+
+pipeline = IntPipeline.Config(box={"value": 7}).make()
+assert isinstance(pipeline.box, IntBox)
+```
+
+Do not put `Box[int]` directly in the topology dictionary. `Box[int]` is a
+generic alias, not a class with its own materialized Config. The named child is
+the point where nonfig resolves `T` and creates concrete validation.
+
+## Inheritance and polymorphism stay Pythonic
+
+Subclasses of configurable classes are configured automatically. A standard
+class that accepts `**kwargs` collects fields from its parent constructor:
+
+```python
+@configurable
+class Service:
+  def __init__(self, timeout: float = 5.0):
+    self.timeout = timeout
+
+
+class RetryingService(Service):
+  def __init__(self, retries: int = 3, **kwargs):
+    super().__init__(**kwargs)
+    self.retries = retries
+
+
+service = RetryingService.Config(timeout=1.0, retries=5).make()
+```
+
+Containers annotated with a configurable base class also accept subclass
+Configs:
+
+```python
+@configurable
+class Application:
+  def __init__(self, service: Service = DEFAULT):
+    self.service = service
+
+
+app = Application.Config(service=RetryingService.Config(timeout=2.0, retries=4)).make()
+
+assert isinstance(app.service, RetryingService)
+```
+
+Use `Leaf[T]` when a value must already be constructed and should not receive
+any Config behavior:
 
 ```python
 from nonfig import Leaf
 
 
+class DatabaseConnection:
+  pass
+
+
 @configurable
-class Processor:
-  def __init__(self, model: Leaf[MyModel]):
-    # 'model' must be a MyModel instance.
-    # Passing a dict or MyModel.Config will raise a ValidationError.
-    self.model = model
+class UsesConnection:
+  def __init__(self, connection: Leaf[DatabaseConnection]):
+    self.connection = connection
 ```
 
-**Leaf vs. DEFAULT:**
+`Leaf` and `DEFAULT` express opposite intentions and cannot be combined.
 
-- **`DEFAULT`** is for **Composition**: It says "This is a sub-component; please
-  auto-configure it using its own defaults."
-- **`Leaf[T]`** is for **Inversion of Control**: It says "This is an external
-  dependency that I (the user) will provide as a pre-instantiated object."
+## Adapt code you do not own
 
-You should **not** use `Leaf[T] = DEFAULT`. They represent opposite intents:
-`Leaf` blocks the configuration transformation that `DEFAULT` specifically
-requests. This is now enforced at runtime with a `TypeError`.
-
-### JAX, Flax & jaxtyping
-
-`nonfig` is designed for machine learning research:
-
-- **`jaxtyping`**: Preserves dimension metadata and works with `@jaxtyped`.
-- **Flax**: Supports `nn.Module` classes natively.
-- **Order**: Always place `@configurable` as the **outermost** decorator.
-
-______________________________________________________________________
-
-## Tooling & CLI
-
-### Script CLI
-
-Register a script entrypoint with `script.run(...)`, then use the `nonfig`
-command to dump editable config/search metadata, inspect fields, or run with
-dot-notation overrides.
+`wrap_external` builds a Config for an undecorated class or callable. This is
+useful for libraries whose source you cannot change.
 
 ```python
-from nonfig import Hyper, configurable, script
+from nonfig import wrap_external
+
+
+class VendorClient:
+  def __init__(self, endpoint: str, timeout: float = 5.0):
+    self.endpoint = endpoint
+    self.timeout = timeout
+
+
+VendorClientConfig = wrap_external(VendorClient)
+
+client = VendorClientConfig(
+  endpoint="https://example.test",
+  timeout=1.0,
+).make()
+
+assert isinstance(client, VendorClient)
+```
+
+Pass `overrides={...}` to refine external annotations with `Hyper`, constraints,
+or nested configurable types.
+
+## Turn a Python file into a configuration CLI
+
+`script.run(...)` exposes a configurable entry point without asking you to write
+argument-parser plumbing.
+
+```python
+# train.py
+from nonfig import Ge, Hyper, configurable, script
 
 
 @configurable
-def train(*, epochs: Hyper[int] = 10, lr: Hyper[float] = 0.01) -> dict:
-  return {"epochs": epochs, "lr": lr}
+def main(
+  *,
+  epochs: Hyper[int, Ge[1]] = 10,
+  lr: Hyper[float, Ge[0]] = 0.01,
+) -> None:
+  print(f"epochs={epochs} lr={lr}")
 
 
 if __name__ == "__main__":
-  script.run(train)
+  script.run(main)
 ```
+
+Inspect, edit, and run it from the shell:
 
 ```bash
 nonfig help-config train.py
@@ -464,64 +514,136 @@ nonfig dump train.py > config.json
 nonfig run train.py epochs=100 lr=0.001
 ```
 
-### IDE Support (`nonfig-stubgen`)
+Dot notation reaches nested fields. Search metadata is available to tooling
+without importing a second schema language.
 
-Because `nonfig` generates classes dynamically, IDEs might need help with
-autocompletion. Generate `.pyi` stubs for your entire project:
+## Keep IDEs and type checkers in the loop
+
+Dynamic Config classes are convenient at runtime. Generated `.pyi` files make
+them visible to Basedpyright, Pyright, and IDEs:
 
 ```bash
 nonfig-stubgen src/
+basedpyright
 ```
 
-The generated stubs preserve keyword-only parameters and configurable methods.
-Run the command again whenever public signatures change. Generation is
-best-effort: a file with invalid Python is reported and skipped while other
-files continue, so read the error output in CI rather than treating the exit
-code as a syntax check.
+The stubs include Config constructors, nested types, keyword-only fields,
+function proxies, `make()` return types, and generic inheritance bindings.
+Regenerate them whenever public signatures change.
 
-Config fields cannot be positional-only. `@configurable` reports those
-signatures immediately; use a small keyword-accepting wrapper when adapting such
-an API.
+For a generic class, stubs reserve `Class[T]` for normal Python type
+specialization. Dictionary topology remains available and statically described
+for non-generic classes.
 
-### Config Loaders
+## Load, flatten, and move configuration
 
-Support for JSON, TOML, and YAML (requires `pyyaml`):
+Load JSON, TOML, or YAML into the same generated model:
 
 ```python
-from nonfig import load_yaml
+from nonfig import load_json, load_toml, load_yaml
 
-config_data = load_yaml("config.yaml")
-config = Model.Config(**config_data)
+
+json_config = Trainer.Config(**load_json("trainer.json"))
+toml_config = Trainer.Config(**load_toml("trainer.toml"))
+yaml_config = Trainer.Config(**load_yaml("trainer.yaml"))
 ```
 
----
+Flatten nested data for sweep tools, environment variables, or key-value stores,
+then reconstruct it losslessly:
+
+```python
+from nonfig import flatten_config, unflatten_config
+
+
+nested = {"optimizer": {"lr": 0.001}, "epochs": 100}
+flat = flatten_config(nested)
+
+assert flat == {"optimizer__lr": 0.001, "epochs": 100}
+assert unflatten_config(flat) == nested
+```
+
+## More useful features
+
+- `__config_validate__` performs cross-field validation.
+- `Pattern`, length constraints, numeric bounds, and literal choices use
+  Pydantic validation.
+- JAX, Flax, jaxtyping, enums, mappings, sequences, and fixed tuples are
+  supported.
+- Configs forbid unknown fields, catching misspelled overrides early.
+- `Config.make()` is cached and optimized for repeated experiment setup.
+
+Cross-field validation stays next to the class whose invariants it protects:
+
+```python
+@configurable
+class Range:
+  def __init__(self, low: float = 0.0, high: float = 1.0):
+    self.low = low
+    self.high = high
+
+  @staticmethod
+  def __config_validate__(config: "Range.Config") -> "Range.Config":
+    if config.low >= config.high:
+      raise ValueError("low must be less than high")
+    return config
+```
+
+## Which tool should I use?
+
+| Goal                                        | Use                                   |
+| ------------------------------------------- | ------------------------------------- |
+| Validate and serialize a class              | `@configurable` and `.Config`         |
+| Construct a nested default                  | `field: Component = DEFAULT`          |
+| Mark a searchable value                     | `Hyper[T, ...]`                       |
+| Fix a reusable generic type                 | `class Child(Base[Type]): pass`       |
+| Declare a concrete component graph          | `Root[{"field": Component}]`          |
+| Combine generic and topology specialization | Put the named child in the dictionary |
+| Configure an external API                   | `wrap_external(...)`                  |
+| Keep an object outside Config machinery     | `Leaf[T]`                             |
+| Configure a function dependency             | `function.Type`                       |
+| Expose a script as a CLI                    | `script.run(...)`                     |
 
 ## Performance
 
-`nonfig` is optimized for high-performance ML loops. `Config.make()` uses a
-cached factory that is 70-80% faster than a standard Pydantic `model_validate`.
+Configuration belongs outside the hot loop. Build once and reuse the result.
 
-| Pattern | Latency | Note |
-| :--- | :--- | :--- |
-| Raw `Class()` | ~0.15us | Baseline |
-| `Config.make()` (Class) | ~0.29us | Reused config instance |
-| `Config(...).make()` | ~1.85us | Full lifecycle |
+| Operation              | Typical latency | Meaning                          |
+| ---------------------- | --------------: | -------------------------------- |
+| Raw constructor        |        ~0.15 µs | No validation                    |
+| Reused `Config.make()` |        ~0.29 µs | Validated Config already exists  |
+| `Config(...).make()`   |        ~1.85 µs | Full validation and construction |
 
-**Best Practice:** Call `.make()` once outside your training loop.
+The exact numbers vary by machine and object graph. The important property is
+that repeated `make()` calls do not rebuild schemas or repeat Pydantic model
+creation.
 
----
+## Why nonfig?
 
-## Comparison
+|                     | nonfig           | YAML-first frameworks       | Hand-written config models |
+| ------------------- | ---------------- | --------------------------- | -------------------------- |
+| Source of truth     | Python signature | Separate files and schemas  | Duplicated Python classes  |
+| Validation          | Pydantic         | Framework-dependent         | Whatever you implement     |
+| Nested objects      | Automatic        | Manual targets or factories | Manual conversion          |
+| Search metadata     | Beside the type  | Separate sweep schema       | Custom                     |
+| Static tooling      | Generated stubs  | Usually partial             | Good, with duplication     |
+| Direct construction | Always available | Framework-dependent         | Usually available          |
 
-| Feature | nonfig | gin-config | hydra | tyro |
-| :--- | :--- | :--- | :--- | :--- |
-| **Philosophy** | Code-first | DI | YAML-first | CLI-first |
-| **Validation** | Pydantic | None | Runtime | Parse-time |
-| **Nesting** | Automatic | Manual | Manual | Automatic |
-| **IDE Support** | Stubs (.pyi) | None | Partial | Full |
+`nonfig` is intentionally code-first. If configuration is the public language of
+your entire application and must be authored without Python context, a
+YAML-first framework may be a better fit. If your configuration describes Python
+objects and experiments, keeping the schema with those objects is hard to beat.
 
----
+## Development
+
+```bash
+uv sync --all-extras
+uv run pytest
+uv run basedpyright
+uv run ruff check .
+```
+
+The full guide and API reference live in [`docs/`](docs/index.md).
 
 ## License
 
-MIT License
+MIT

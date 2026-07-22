@@ -320,27 +320,76 @@ class Processor:
 
 ### Generic Classes
 
-Generic classes preserve type parameters in their Config:
+Named, field-preserving subclasses resolve normal Python generic arguments into
+their own Config:
 
 ```python
-@configurable
-class Container[T]:
-  def __init__(self, count: int = 0):
-    self.count = count
-
-
-# PEP 695 style generics work
-assert hasattr(Container.Config, "__type_params__")
-
-# Generic[T] style also supported
-from typing import Generic, TypeVar
-
-T = TypeVar("T")
+from nonfig import DEFAULT, configurable
 
 
 @configurable
-class OldStyle(Generic[T]): ...
+class Box[T]:
+  def __init__(self, value: T):
+    self.value = value
+
+
+class IntBox(Box[int]):
+  pass
+
+
+config = IntBox.Config(value=3)
+box = config.make()
+assert type(box) is IntBox
+assert box.value == 3
+assert IntBox.Config.model_fields["value"].annotation is int
 ```
+
+The binding also flows through field-preserving inheritance chains, dataclasses,
+legacy `Generic[T]`, and nested annotations such as `list[T]`. Generated stubs
+let the type checker reject `IntBox.Config(value="wrong")`; runtime validation
+rejects it too.
+
+`DEFAULT` on an open TypeVar waits for a concrete child:
+
+```python
+from nonfig import DEFAULT, configurable
+
+
+@configurable
+class Component:
+  pass
+
+
+@configurable
+class Holder[T]:
+  def __init__(self, value: T = DEFAULT):
+    self.value = value
+
+
+class ComponentHolder(Holder[Component]):
+  pass
+
+
+assert isinstance(ComponentHolder.Config().make().value, Component)
+```
+
+`Holder.Config(value=some_value)` is allowed, while `Holder.Config()` raises a
+clear unresolved-TypeVar error. A TypeVar bound constrains acceptable concrete
+types but does not choose its own default.
+
+This feature intentionally covers field-preserving children. Adding methods is
+fine, but replacing `__init__` with new Config fields is not statically modeled;
+stub generation emits a diagnostic. Put ordinary values in Configs or use the
+existing dictionary bracket specialization. Generic arguments (`Box[int]`) are
+types, and legacy brackets (`Client[{...}]`) remain supported.
+
+On a generic class, generated stubs prioritize native subscription such as
+`Box[int]` and omit the incompatible dictionary-override `__class_getitem__`
+signature. Dictionary brackets on that same class remain available at runtime.
+
+Legacy `Generic[T]` declarations work the same way. Generated stubs express
+them using equivalent PEP 695 syntax so nested Config types inherit the concrete
+binding correctly.
 
 ### Enums
 

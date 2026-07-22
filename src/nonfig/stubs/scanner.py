@@ -5,10 +5,19 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from pathlib import Path
+import warnings
 
 from nonfig.constraints import validate_constraint_conflicts
 
 __all__ = ["ConfigurableInfo", "HyperParam", "extract_primitive_aliases", "scan_module"]
+
+
+def local_base_name(base: ast.expr) -> str | None:
+  if isinstance(base, ast.Name):
+    return base.id
+  if isinstance(base, ast.Subscript) and isinstance(base.value, ast.Name):
+    return base.value.id
+  return None
 
 
 @dataclass
@@ -36,6 +45,72 @@ class ConfigurableInfo:
   owner: str | None = None
   receiver_type: str | None = None
   keyword_only: set[str] = field(default_factory=set)
+  type_params: tuple[str, ...] = ()
+  type_param_declarations: tuple[str, ...] = ()
+  bases: tuple[str, ...] = ()
+
+
+def _class_generic_info(
+  node: ast.ClassDef,
+  legacy_declarations: dict[str, str] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+  declarations = tuple(ast.unparse(param) for param in node.type_params)
+  names = tuple(
+    getattr(param, "name", declaration)
+    for param, declaration in zip(node.type_params, declarations, strict=True)
+  )
+  bases = tuple(ast.unparse(base) for base in node.bases)
+  if names:
+    return names, declarations, bases
+
+  for base in node.bases:
+    if not isinstance(base, ast.Subscript):
+      continue
+    root = base.value
+    if not (
+      (isinstance(root, ast.Name) and root.id == "Generic")
+      or (isinstance(root, ast.Attribute) and root.attr == "Generic")
+    ):
+      continue
+    args = base.slice.elts if isinstance(base.slice, ast.Tuple) else [base.slice]
+    legacy_names = tuple(ast.unparse(arg) for arg in args)
+    declarations = tuple(
+      (legacy_declarations or {}).get(name, name) for name in legacy_names
+    )
+    remaining_bases = tuple(
+      ast.unparse(candidate) for candidate in node.bases if candidate is not base
+    )
+    return legacy_names, declarations, remaining_bases
+  return (), (), bases
+
+
+def _legacy_typevar_declarations(tree: ast.Module) -> dict[str, str]:
+  declarations: dict[str, str] = {}
+  for node in tree.body:
+    if not (
+      isinstance(node, ast.Assign)
+      and len(node.targets) == 1
+      and isinstance(node.targets[0], ast.Name)
+      and isinstance(node.value, ast.Call)
+    ):
+      continue
+    target = node.targets[0].id
+    func = node.value.func
+    if not (
+      (isinstance(func, ast.Name) and func.id == "TypeVar")
+      or (isinstance(func, ast.Attribute) and func.attr == "TypeVar")
+    ):
+      continue
+    bound = next((kw.value for kw in node.value.keywords if kw.arg == "bound"), None)
+    constraints = node.value.args[1:]
+    if bound is not None:
+      declarations[target] = f"{target}: {ast.unparse(bound)}"
+    elif constraints:
+      rendered = ", ".join(ast.unparse(value) for value in constraints)
+      declarations[target] = f"{target}: ({rendered})"
+    else:
+      declarations[target] = target
+  return declarations
 
 
 def _is_configurable_decorator(node: ast.expr, aliases: set[str]) -> bool:
@@ -414,6 +489,7 @@ def _scan_function(  # noqa: PLR0914
 def _scan_class(
   node: ast.ClassDef,
   configurable_aliases: set[str],
+  legacy_declarations: dict[str, str] | None = None,
 ) -> ConfigurableInfo | None:
   """Scan a class for @configurable decorator."""
   has_configurable = any(
@@ -511,6 +587,7 @@ def _scan_class(
           )
         )
 
+  type_params, declarations, bases = _class_generic_info(node, legacy_declarations)
   return ConfigurableInfo(
     name=node.name,
     is_class=True,
@@ -518,6 +595,9 @@ def _scan_class(
     return_type=node.name,
     docstring=ast.get_docstring(node),
     keyword_only=keyword_only,
+    type_params=type_params,
+    type_param_declarations=declarations,
+    bases=bases,
   )
 
 
@@ -792,6 +872,7 @@ def scan_module(path: Path) -> tuple[list[ConfigurableInfo], set[str]]:
 
   configurable_aliases, wrap_aliases = _extract_configurable_aliases(tree)
   type_aliases = extract_primitive_aliases(tree)
+  legacy_declarations = _legacy_typevar_declarations(tree)
 
   # Pass 1: Collect all names that refer to configurations in this module
   config_names = _collect_config_names(tree, configurable_aliases, wrap_aliases)
@@ -806,7 +887,7 @@ def scan_module(path: Path) -> tuple[list[ConfigurableInfo], set[str]]:
       if info:
         results.append(info)
     elif isinstance(node, ast.ClassDef):
-      info = _scan_class(node, configurable_aliases)
+      info = _scan_class(node, configurable_aliases, legacy_declarations)
       if info:
         results.append(info)
       for item in node.body:
@@ -816,5 +897,28 @@ def scan_module(path: Path) -> tuple[list[ConfigurableInfo], set[str]]:
           )
           if method_info:
             results.append(method_info)
+
+  generic_names = {info.name for info in results if info.is_class and info.type_params}
+  generic_lineage: set[str] = set()
+  for node in tree.body:
+    if not isinstance(node, ast.ClassDef):
+      continue
+    extends_local_generic = any(
+      local_base_name(base) in generic_lineage for base in node.bases
+    )
+    if node.name in generic_names or extends_local_generic:
+      generic_lineage.add(node.name)
+    if node.name in generic_names:
+      continue
+    adds_init = any(
+      isinstance(item, ast.FunctionDef) and item.name == "__init__"
+      for item in node.body
+    )
+    if extends_local_generic and adds_init:
+      warnings.warn(
+        "Stub generation cannot model constructor-extending generic subclass "
+        + f"'{node.name}'; its inherited Config only covers base fields.",
+        stacklevel=2,
+      )
 
   return results, type_aliases

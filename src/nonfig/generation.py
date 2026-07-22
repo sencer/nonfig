@@ -32,6 +32,7 @@ from nonfig.extraction import (
 )
 from nonfig.models import (
   BoundFunction,
+  DefaultSentinel,
   MakeableModel,
   calculate_class_make_fields,
   is_nested_type,
@@ -143,12 +144,12 @@ def _get_type_params(cls: type[Any]) -> tuple[Any, ...] | None:
   from typing import Generic, get_args, get_origin
 
   # PEP 695 style: class Foo[T]
-  type_params = getattr(cls, "__type_params__", None)
+  type_params = cls.__dict__.get("__type_params__")
   if type_params:
     return type_params
 
   # Generic[T] style: class Foo(Generic[T])
-  for base in getattr(cls, "__orig_bases__", ()):
+  for base in cls.__dict__.get("__orig_bases__", ()):
     if get_origin(base) is Generic:
       args = get_args(base)
       if args:
@@ -315,10 +316,14 @@ def wrap_external(
         + "and passes them positionally to the target."
       )
 
-    params = extract_class_params(target)
+    unresolved_defaults: dict[str, tuple[str, ...]] = {}
+    params = extract_class_params(target, unresolved_defaults)
     if overrides:
       _apply_wrap_overrides(target, params, overrides)
-    return cast("type[MakeableModel[Any]]", _create_class_config(target, params))
+    return cast(
+      "type[MakeableModel[Any]]",
+      _create_class_config(target, params, unresolved_defaults=unresolved_defaults),
+    )
 
   if callable(target):
     # Check for positional-only arguments which we cannot support as keyword-only fields
@@ -654,7 +659,8 @@ def _configurable_class[T](
       return cls
 
     # Extract parameters
-    params = extract_class_params(cls)
+    unresolved_defaults: dict[str, tuple[str, ...]] = {}
+    params = extract_class_params(cls, unresolved_defaults)
     _reject_configured_positional_only(cls, set(params))
 
     # Apply overrides if present
@@ -668,7 +674,10 @@ def _configurable_class[T](
       and "__dataclass_fields__" not in cls.__dict__
     )
     config_cls = _create_class_config(
-      cls, params, validate_defaults=not pending_dataclass
+      cls,
+      params,
+      validate_defaults=not pending_dataclass,
+      unresolved_defaults=unresolved_defaults,
     )
     config_cls.__nonfig_target_init__ = cls.__init__
 
@@ -707,11 +716,10 @@ def _configurable_class[T](
         # Create a new subclass that inherits from the original
         # We don't need to define any new methods, just make it configurable with overrides
         class Specialized(cls_arg):
-          pass
+          __nonfig_specialized__ = True
 
         Specialized.__name__ = f"{cls_arg.__name__}_Spec"
         Specialized.__module__ = cls_arg.__module__
-        Specialized.__nonfig_specialized__ = True
 
         # Apply configurable with overrides
         return configurable(Specialized, overrides=overrides_arg)
@@ -769,6 +777,7 @@ def _create_class_config[T](
   params: dict[str, tuple[Any, FieldInfo]],
   *,
   validate_defaults: bool = True,
+  unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
 ) -> type[MakeableModel[T]]:
   """Create a Config class for a target class."""
   # Check for reserved names
@@ -805,6 +814,36 @@ def _create_class_config[T](
     ),
   )
 
+  if unresolved_defaults:
+    original_init = config_cls.__init__
+    unresolved = dict(unresolved_defaults)
+
+    def unresolved_error(fields: dict[str, tuple[str, ...]]) -> TypeError:
+      if len(fields) == 1:
+        type_params = next(iter(fields.values()))
+        details = ", ".join(type_params)
+      else:
+        details = ", ".join(
+          f"{name} ({', '.join(type_params)})" for name, type_params in fields.items()
+        )
+      return TypeError(
+        f"{cls.__name__}.Config cannot resolve DEFAULT until generic "
+        + f"parameters are bound: {details}"
+      )
+
+    def guarded_init(self: Any, **data: Any) -> None:
+      missing = {
+        name: type_params
+        for name, type_params in unresolved.items()
+        if name not in data or isinstance(data[name], DefaultSentinel)
+      }
+      if missing:
+        raise unresolved_error(missing)
+      original_init(self, **data)
+
+    config_cls.__init__ = guarded_init
+    config_cls.__nonfig_unresolved_defaults__ = unresolved
+
   # Propagate docstring
   if cls.__doc__:
     config_cls.__doc__ = f"Configuration for {cls.__name__}.\n\n{cls.__doc__}"
@@ -822,9 +861,25 @@ def _create_class_config[T](
   config_cls._is_always_leaf = is_leaf
 
   # Add the make method directly
-  config_cls.make = _create_class_make_method(
+  make_method = _create_class_make_method(
     cls, is_leaf=is_leaf, maybe_nested=maybe_nested
   )
+  if unresolved_defaults:
+    unresolved = dict(unresolved_defaults)
+
+    def guarded_make(self: MakeableModel[T]) -> T:
+      remaining = {
+        name: type_params
+        for name, type_params in unresolved.items()
+        if name not in self.__dict__ or isinstance(self.__dict__[name], DefaultSentinel)
+      }
+      if remaining:
+        raise unresolved_error(remaining)
+      return make_method(self)
+
+    config_cls.make = guarded_make
+  else:
+    config_cls.make = make_method
 
   return config_cls
 

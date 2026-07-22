@@ -6,7 +6,12 @@ import ast
 from pathlib import Path
 from typing import Any, cast
 
-from nonfig.stubs.scanner import ConfigurableInfo, HyperParam, scan_module
+from nonfig.stubs.scanner import (
+  ConfigurableInfo,
+  HyperParam,
+  local_base_name,
+  scan_module,
+)
 
 __all__ = ["generate_stub_for_file", "generate_stubs_for_directory"]
 
@@ -685,6 +690,8 @@ def _generate_config_class(
   # Determine make() return type
   if info.is_class:
     make_return = info.return_type
+    if info.type_params:
+      make_return += f"[{', '.join(info.type_params)}]"
   # For functions, make() returns a callable
   elif info.call_params:
     call_param_types = ", ".join(t for _, t, _ in info.call_params)
@@ -778,7 +785,16 @@ def _generate_class_stub(
   """Generate stub for a @configurable decorated class."""
   lines: list[str] = []
 
-  lines.append(f"class {info.name}:")
+  type_params = (
+    f"[{', '.join(info.type_param_declarations)}]" if info.type_params else ""
+  )
+  kept_bases = tuple(
+    base
+    for base in info.bases
+    if not (base.startswith("Generic[") or base.startswith("typing.Generic["))
+  )
+  bases = f"({', '.join(kept_bases)})" if kept_bases else ""
+  lines.append(f"class {info.name}{type_params}{bases}:")
 
   doc_section = _generate_params_doc_section(
     info.params, aliases=aliases, configurable_names=configurable_names
@@ -827,10 +843,11 @@ def _generate_class_stub(
   # - OverridesDict types the dict so wrong-type overrides are caught (when the dict
   #   is assigned to a typed variable before passing).
   # - type[Self] return eliminates Any propagation so the result is still a typed class.
-  lines.append("    @classmethod")
-  lines.append(
-    "    def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ..."
-  )
+  if not info.type_params:
+    lines.append("    @classmethod")
+    lines.append(
+      "    def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ..."
+    )
 
   return "\n".join(lines)
 
@@ -1461,7 +1478,7 @@ def _build_import_section(
   return lines
 
 
-def generate_stub_content(
+def generate_stub_content(  # noqa: PLR0914
   infos: list[ConfigurableInfo],
   source_path: Path,
   aliases: set[str] | None = None,
@@ -1487,6 +1504,22 @@ def generate_stub_content(
   configurable_stubs = _generate_configurable_stubs(
     infos, transform_aliases, configurable_names
   )
+
+  dependent_classes: list[str] = []
+  independent_classes: list[str] = []
+  available_bases = set(configurable_names)
+  for class_stub in public_classes:
+    parsed = ast.parse(class_stub).body[0]
+    depends_on_configurable = isinstance(parsed, ast.ClassDef) and any(
+      local_base_name(base) in available_bases for base in parsed.bases
+    )
+    (dependent_classes if depends_on_configurable else independent_classes).append(
+      class_stub
+    )
+    if depends_on_configurable and isinstance(parsed, ast.ClassDef):
+      available_bases.add(parsed.name)
+  public_classes = independent_classes
+  configurable_stubs.extend(dependent_classes)
 
   # Combine all stubs to collect used names
   all_stubs = "\n\n".join(
