@@ -6,8 +6,20 @@ from pathlib import Path
 import tempfile
 from textwrap import dedent
 
-from nonfig.stubs.generator import generate_stub_content
+from nonfig.stubs.generator import _assemble_stub_content, generate_stub_content
 from nonfig.stubs.scanner import scan_module
+
+
+def test_stub_assembly_preserves_equals_inside_literals() -> None:
+  content = _assemble_stub_content(
+    [],
+    [],
+    [],
+    [],
+    ["value: Literal['a=b']='a=b'"],
+  )
+
+  assert "Literal['a=b']" in content
 
 
 def test_stub_generator_preserves_special_types():

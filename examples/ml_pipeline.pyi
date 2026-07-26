@@ -5,9 +5,10 @@ Do not edit manually - regenerate with: nonfig-stubgen <path>
 
 from __future__ import annotations
 
-from typing import TypedDict, override
+from collections.abc import Mapping
+from typing import Any, ClassVar, Protocol, Self, TypedDict, override
 
-from nonfig import DEFAULT, MakeableModel
+from nonfig import DEFAULT, MakeableModel as _NCMakeableModel
 
 def example_basic_usage() -> None: ...
 def example_custom_config() -> None: ...
@@ -36,7 +37,14 @@ class DataPreprocessor:
     augment: bool
     train_test_split: float
 
-  class Config(MakeableModel[DataPreprocessor]):
+  class OverridesDict(TypedDict, total=False):
+    """Specialization overrides for DataPreprocessor[{...}]."""
+
+    normalize: bool
+    augment: bool
+    train_test_split: float
+
+  class Config(_NCMakeableModel[DataPreprocessor]):
     """Configuration class for DataPreprocessor.
 
     Preprocesses input data with normalization and augmentation.
@@ -70,6 +78,8 @@ class DataPreprocessor:
   def __init__(
     self, normalize: bool = ..., augment: bool = ..., train_test_split: float = ...
   ) -> None: ...
+  @classmethod
+  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
 
 class Optimizer:
   """Gradient descent optimizer with momentum.
@@ -93,7 +103,14 @@ class Optimizer:
     momentum: float
     weight_decay: float
 
-  class Config(MakeableModel[Optimizer]):
+  class OverridesDict(TypedDict, total=False):
+    """Specialization overrides for Optimizer[{...}]."""
+
+    learning_rate: float
+    momentum: float
+    weight_decay: float
+
+  class Config(_NCMakeableModel[Optimizer]):
     """Configuration class for Optimizer.
 
     Gradient descent optimizer with momentum.
@@ -131,6 +148,8 @@ class Optimizer:
   def __init__(
     self, learning_rate: float = ..., momentum: float = ..., weight_decay: float = ...
   ) -> None: ...
+  @classmethod
+  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
 
 class Model:
   """Simple neural network model.
@@ -157,7 +176,15 @@ class Model:
     dropout: float
     optimizer_config: Optimizer.Config | Optimizer.ConfigDict
 
-  class Config(MakeableModel[Model]):
+  class OverridesDict(TypedDict, total=False):
+    """Specialization overrides for Model[{...}]."""
+
+    hidden_size: int
+    num_layers: int
+    dropout: float
+    optimizer_config: type[Optimizer] | Optimizer.Config | Optimizer.ConfigDict
+
+  class Config(_NCMakeableModel[Model]):
     """Configuration class for Model.
 
     Simple neural network model.
@@ -196,17 +223,50 @@ class Model:
   hidden_size: int
   num_layers: int
   dropout: float
-  optimizer_config: Optimizer
+  optimizer_config: Optimizer.Config | Optimizer.ConfigDict
   def __init__(
     self,
     hidden_size: int = ...,
     num_layers: int = ...,
     dropout: float = ...,
-    optimizer_config: Optimizer = DEFAULT,
+    optimizer_config: Optimizer.Config | Optimizer.ConfigDict = DEFAULT,
   ) -> None: ...
+  @classmethod
+  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
 
-class train_model:  # noqa: N801
-  """Complete training pipeline.
+class _train_model_Bound(Protocol):  # noqa: N801
+  """Bound function with hyperparameters as attributes."""
+  @property
+  def keywords(self) -> Mapping[str, Any]: ...
+  @property
+  def epochs(self) -> int: ...
+  @property
+  def batch_size(self) -> int: ...
+  @property
+  def preprocessor(self) -> DataPreprocessor.Config | DataPreprocessor.ConfigDict: ...
+  @property
+  def model(self) -> Model.Config | Model.ConfigDict: ...
+  def __call__(self, data: list[float]) -> dict[str, object]: ...
+
+class _train_model_ConfigDict(TypedDict, total=False):  # noqa: N801
+  """Configuration dictionary for train_model.
+
+  Configuration:
+      epochs (int)
+      batch_size (int)
+      preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
+      model (Model.Config | Model.ConfigDict)
+  """
+
+  epochs: int
+  batch_size: int
+  preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict
+  model: Model.Config | Model.ConfigDict
+
+class _train_model_Config(_NCMakeableModel[_train_model_Bound]):  # noqa: N801
+  """Configuration class for train_model.
+
+  Complete training pipeline.
 
   Args:
     data: Raw training data
@@ -218,92 +278,50 @@ class train_model:  # noqa: N801
   Returns:
     Training results with final loss and metrics
 
-  Call Arguments:
-      data (list[float])
-
-  Hyperparameters:
+  Configuration:
       epochs (int)
       batch_size (int)
       preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
       model (Model.Config | Model.ConfigDict)
   """
 
-  class _BoundFunction:
-    """Bound function with hyperparameters as attributes."""
-
-    epochs: int
-    batch_size: int
-    preprocessor: DataPreprocessor
-    model: Model
-    def __call__(self, data: list[float]) -> dict[str, object]: ...
-
-  class ConfigDict(TypedDict, total=False):
-    """Configuration dictionary for train_model.
-
-    Configuration:
-        epochs (int)
-        batch_size (int)
-        preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
-        model (Model.Config | Model.ConfigDict)
-    """
-
-    epochs: int
-    batch_size: int
-    preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict
-    model: Model.Config | Model.ConfigDict
-
-  class Config(MakeableModel[_BoundFunction]):
-    """Configuration class for train_model.
-
-    Complete training pipeline.
-
-    Args:
-      data: Raw training data
-      epochs: Number of training epochs
-      batch_size: Batch size for training
-      preprocessor: Data preprocessing (nested configs are auto-instantiated)
-      model: Model architecture and optimizer
-
-    Returns:
-      Training results with final loss and metrics
-
-    Configuration:
-        epochs (int)
-        batch_size (int)
-        preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
-        model (Model.Config | Model.ConfigDict)
-    """
-
-    epochs: int
-    batch_size: int
-    preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict
-    model: Model.Config | Model.ConfigDict
-    def __init__(
-      self,
-      *,
-      epochs: int = ...,
-      batch_size: int = ...,
-      preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict = DEFAULT,
-      model: Model.Config | Model.ConfigDict = DEFAULT,
-    ) -> None: ...
-    """Initialize configuration for train_model.
-
-        Configuration:
-            epochs (int)
-            batch_size (int)
-            preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
-            model (Model.Config | Model.ConfigDict)
-        """
-
-    @override
-    def make(self) -> train_model._BoundFunction: ...
-
-  Type = _BoundFunction
-  def __call__(
+  epochs: int
+  batch_size: int
+  preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict
+  model: Model.Config | Model.ConfigDict
+  def __init__(
     self,
+    *,
+    epochs: int = ...,
+    batch_size: int = ...,
+    preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict = DEFAULT,
+    model: Model.Config | Model.ConfigDict = DEFAULT,
+  ) -> None: ...
+  """Initialize configuration for train_model.
+
+    Configuration:
+        epochs (int)
+        batch_size (int)
+        preprocessor (DataPreprocessor.Config | DataPreprocessor.ConfigDict)
+        model (Model.Config | Model.ConfigDict)
+    """
+
+  @override
+  def make(self) -> _train_model_Bound: ...
+
+class train_model:  # noqa: N801
+  Type = _train_model_Bound
+  Config = _train_model_Config
+  ConfigDict = _train_model_ConfigDict
+  epochs: ClassVar[int]
+  batch_size: ClassVar[int]
+  preprocessor: ClassVar[DataPreprocessor.Config | DataPreprocessor.ConfigDict]
+  model: ClassVar[Model.Config | Model.ConfigDict]
+  def __new__(
+    cls,
     data: list[float],
     epochs: int = ...,
     batch_size: int = ...,
-    preprocessor: DataPreprocessor = DEFAULT,
-    model: Model = DEFAULT,
+    preprocessor: DataPreprocessor.Config | DataPreprocessor.ConfigDict = DEFAULT,
+    model: Model.Config | Model.ConfigDict = DEFAULT,
   ) -> dict[str, object]: ...

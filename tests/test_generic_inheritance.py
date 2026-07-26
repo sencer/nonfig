@@ -58,6 +58,23 @@ def test_generic_owner_namespace_resolves_nested_annotation() -> None:
   assert made.item is item
 
 
+def test_generic_unresolved_return_does_not_block_resolvable_parameter() -> None:
+  @configurable
+  class Box[T]:
+    def __init__(self, value: Hyper[int] = 1) -> "NeverDefined":  # noqa: F821, UP037
+      self.value = value
+
+  assert Box.Config(value=2).make().value == 2
+
+
+def test_generic_function_fallback_resolves_own_type_parameter() -> None:
+  @configurable
+  def identity[T](value: Hyper[T]) -> "NeverDefined":  # noqa: F821, UP037
+    return value
+
+  assert "value" in identity.Config.model_fields
+
+
 def test_native_and_legacy_subscriptions_coexist() -> None:
   @configurable
   class Box[T]:
@@ -174,6 +191,7 @@ def test_generic_dataclass_child_is_concrete() -> None:
   class Data[T]:
     value: T
 
+  @configurable
   class IntData(Data[int]):
     pass
 

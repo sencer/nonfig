@@ -862,6 +862,8 @@ def _generate_function_stub(
   # Generate the BoundFunction Protocol
   lines.append(f"class _{stem}_Bound(Protocol):  # noqa: N801")
   lines.append('    """Bound function with hyperparameters as attributes."""')
+  lines.append("    @property")
+  lines.append("    def keywords(self) -> Mapping[str, Any]: ...")
 
   for param in info.params:
     config_type = _transform_to_config_type(
@@ -1334,7 +1336,6 @@ def _assemble_stub_content(
   lines.append("")
 
   lines.extend(import_lines)
-  lines.append("")
 
   if public_constants:
     lines.append("")
@@ -1352,9 +1353,7 @@ def _assemble_stub_content(
     lines.append("")
     lines.append(stub)
 
-  lines.append("")
-
-  return "\n".join(lines)
+  return "\n".join(lines).rstrip() + "\n"
 
 
 def _build_import_section(
@@ -1382,41 +1381,25 @@ def _build_import_section(
       kept_other_imports.append(imp)
   other_imports = kept_other_imports
 
-  # Track what we're already importing
-  # Note: We alias MakeableModel to _NCMakeableModel, so we don't
-  # add MakeableModel to already_imported. If the user imports it,
-  # it's distinct from our internal base class alias.
-  already_imported: set[str] = set()
-  if has_callable:
-    already_imported.add("Callable")
-  if has_default:
-    already_imported.add("DEFAULT")
-
-  filtered_imports = _filter_imports(other_imports, used_names, already_imported)
-
-  # Check if TYPE_CHECKING is used in filtered imports
-  has_type_checking_block = any(
-    "TYPE_CHECKING" in imp and imp.lstrip().startswith("if ")
-    for imp in filtered_imports
-  )
-
-  # Future imports first
-  if future_imports:
-    lines.extend(future_imports)
-    lines.append("")
-
-  # Standard library imports
+  # Track names already imported by generator stdlib sections
   std_imports: list[str] = []
-  if has_callable:
-    std_imports.append("from collections.abc import Callable")
 
-  # Detect common typing decorators/types
-  typing_names_to_check = {
+  abc_names = [
+    name
+    for name, used in (("Callable", has_callable), ("Mapping", "Mapping" in used_names))
+    if used
+  ]
+  if abc_names:
+    std_imports.append(f"from collections.abc import {', '.join(abc_names)}")
+
+  if "dataclass" in used_names:
+    std_imports.append("from dataclasses import dataclass")
+
+  typing_candidates = {
     "Annotated",
     "Any",
     "ClassVar",
     "Literal",
-    "Optional",
     "Protocol",
     "Self",
     "TypedDict",
@@ -1428,49 +1411,46 @@ def _build_import_section(
     "sealed",
   }
 
-  used_typing_names: set[str] = set()
-  for name in typing_names_to_check:
-    if name in used_names:
-      used_typing_names.add(name)
-
-  if has_type_checking_block:
-    used_typing_names.add("TYPE_CHECKING")
-
-  # @overload is emitted by the generator for Config.__init__ stubs, not in user source,
-  # so it won't appear in used_names. Add it whenever the generated content uses it.
+  used_typing: set[str] = {n for n in typing_candidates if n in used_names}
   if "@overload" in all_stubs:
-    used_typing_names.add("overload")
+    used_typing.add("overload")
 
-  if used_typing_names:
-    std_imports.append(f"from typing import {', '.join(sorted(used_typing_names))}")
-
+  # Do not filter out typing names from user source unless they are generator-generated decorators
+  already_imported: set[str] = {"Callable", "DEFAULT"}
   if "dataclass" in used_names:
-    std_imports.append("from dataclasses import dataclass")
+    already_imported.add("dataclass")
+  already_imported.update(used_typing)
+
+  filtered_imports = _filter_imports(other_imports, used_names, already_imported)
+
+  if any(
+    "TYPE_CHECKING" in imp and imp.lstrip().startswith("if ")
+    for imp in filtered_imports
+  ):
+    used_typing.add("TYPE_CHECKING")
+
+  if used_typing:
+    std_imports.append(f"from typing import {', '.join(sorted(used_typing))}")
+
+  # Future imports first
+  if future_imports:
+    lines.extend(future_imports)
+    lines.append("")
 
   if std_imports:
     lines.extend(std_imports)
     lines.append("")
 
   # nonfig imports
-  # Use alias to avoid collision with user's own MakeableModel
-  lines.append("from nonfig import MakeableModel as _NCMakeableModel")
+  nonfig_exports = {"DEFAULT", "Overrides", "Hyper", "Leaf"}
+  used_nonfig = sorted(
+    {n for n in nonfig_exports if n in used_names}
+    | ({"DEFAULT"} if has_default else set())
+  )
+  nonfig_items = [*used_nonfig, "MakeableModel as _NCMakeableModel"]
+  lines.append(f"from nonfig import {', '.join(nonfig_items)}")
 
-  # Detect common nonfig exports by usage
-  nonfig_exports_to_check = {"DEFAULT", "Overrides", "Hyper", "Leaf"}
-  used_nonfig_exports: set[str] = set()
-
-  for name in nonfig_exports_to_check:
-    if name in used_names:
-      used_nonfig_exports.add(name)
-
-  if has_default and "DEFAULT" not in used_nonfig_exports:
-    # Fallback check for DEFAULT since it's used in default_str logic
-    used_nonfig_exports.add("DEFAULT")
-
-  if used_nonfig_exports:
-    lines.append(f"from nonfig import {', '.join(sorted(used_nonfig_exports))}")
-
-  # Other filtered imports
+  # Other filtered imports (user source imports)
   if filtered_imports:
     lines.append("")
     lines.extend(filtered_imports)

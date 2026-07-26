@@ -34,8 +34,10 @@ from nonfig.models import (
   BoundFunction,
   DefaultSentinel,
   MakeableModel,
+  _active_make_path,
+  _stale_dataclass_fields,
   calculate_class_make_fields,
-  is_nested_type,
+  check_target_freshness_fast,
   recursive_make,
 )
 
@@ -49,20 +51,36 @@ __all__ = ["configurable", "wrap_external"]
 # Lock for thread-safe decoration
 _decoration_lock = threading.RLock()
 
-# Reserved Pydantic field names that cannot be used as Config field names
-_RESERVED_PYDANTIC_NAMES = {"model_config", "model_fields", "model_computed_fields"}
-
 # Names reserved by nonfig on the Config class
 _NONFIG_RESERVED_NAMES = {
   "make",
   "_make_impl",
   "_is_always_leaf",
   "_maybe_nested_fields",
+  "_nc_meta",
   "func",
   "args",
   "keywords",
   "__wrapped__",
+  "copy",
 }
+
+
+# Reserved Pydantic/BaseModel field names: derived from MakeableModel's public attributes
+# (excluding names already reserved by nonfig above). This automatically covers any
+# attrs added by new Pydantic versions and explicitly protects model_copy,
+# model_json_schema, model_extra, and model_dump. model_name is valid.
+def _derive_pydantic_reserved() -> frozenset[str]:
+  from nonfig.models import MakeableModel
+
+  return frozenset(
+    name
+    for name in dir(MakeableModel)
+    if not name.startswith("__") and name not in _NONFIG_RESERVED_NAMES
+  )
+
+
+_RESERVED_PYDANTIC_NAMES: frozenset[str] = _derive_pydantic_reserved()
 
 _ALL_RESERVED_NAMES = _RESERVED_PYDANTIC_NAMES | _NONFIG_RESERVED_NAMES
 
@@ -646,7 +664,7 @@ def _apply_wrap_overrides(
 
 
 def _configurable_class[T](
-  cls: type[T], *, overrides: dict[str, Any] | None = None, _auto: bool = False
+  cls: type[T], *, overrides: dict[str, Any] | None = None
 ) -> type[T]:
   """Apply configurable to a class or dataclass."""
   # Fast path: check if THIS class has its OWN Config (not inherited)
@@ -668,15 +686,9 @@ def _configurable_class[T](
       _apply_wrap_overrides(cls, params, overrides)
 
     # Create the Config class (includes validation hook if present)
-    pending_dataclass = (
-      _auto
-      and dataclasses.is_dataclass(cls)
-      and "__dataclass_fields__" not in cls.__dict__
-    )
     config_cls = _create_class_config(
       cls,
       params,
-      validate_defaults=not pending_dataclass,
       unresolved_defaults=unresolved_defaults,
     )
     config_cls.__nonfig_target_init__ = cls.__init__
@@ -762,21 +774,62 @@ def _inject_init_subclass(cls: type[Any]) -> None:
       if hasattr(super_cls, "__init_subclass__"):
         super_cls.__init_subclass__(**kwargs)
 
-    # 2. Automatically make the subclass configurable
-    # The configurable() function is idempotent (checks for Config existence)
-    # We must call it on sub_cls, not cls
-    _configurable_class(sub_cls, _auto=True)
+    # A dataclass base makes an empty/method-only child look like a dataclass.
+    # It is safe to configure it immediately; a child declaring fields still
+    # needs @dataclass to build its own field table.
+    if (
+      dataclasses.is_dataclass(sub_cls)
+      and "__dataclass_fields__" not in sub_cls.__dict__
+      and _stale_dataclass_fields(sub_cls)
+    ):
+      return
+
+    _configurable_class(sub_cls)
 
   # Attach as a classmethod
   # Explicitly use setattr because __init_subclass__ type is special and direct assignment fails type check
   setattr(cls, "__init_subclass__", classmethod(auto_config_init_subclass))
 
 
+def _rebuild_model_namespace(config_cls: type[Any], target: Any) -> None:
+  try:
+    import sys
+
+    import nonfig.constraints as nc_constraints
+    import nonfig.search as nc_search
+    from nonfig.typedefs import (
+      Hyper as NCHyper,
+      Leaf as NCLeaf,
+      Overrides as NCOverrides,
+    )
+
+    ns: dict[str, Any] = {
+      "Hyper": NCHyper,
+      "Leaf": NCLeaf,
+      "Overrides": NCOverrides,
+    }
+    for name in dir(nc_constraints):
+      if not name.startswith("_"):
+        ns[name] = getattr(nc_constraints, name)
+    for name in dir(nc_search):
+      if not name.startswith("_"):
+        ns[name] = getattr(nc_search, name)
+    target_mod = getattr(target, "__module__", None)
+    if target_mod and target_mod in sys.modules:
+      ns.update(vars(sys.modules[target_mod]))
+    target_globals = getattr(target, "__globals__", None)
+    if isinstance(target_globals, dict):
+      ns.update(cast("dict[str, Any]", target_globals))
+
+    config_cls.model_rebuild(_types_namespace=ns, raise_errors=False)
+  except Exception:  # noqa: BLE001, S110
+    pass
+
+
 def _create_class_config[T](
   cls: type[T],
   params: dict[str, tuple[Any, FieldInfo]],
   *,
-  validate_defaults: bool = True,
   unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
 ) -> type[MakeableModel[T]]:
   """Create a Config class for a target class."""
@@ -787,8 +840,7 @@ def _create_class_config[T](
       raise ValueError(
         f"Parameter '{name}' is reserved by {source} and cannot be used as a Config field. Please rename this parameter in your __init__ or dataclass."
       )
-  if validate_defaults:
-    _validate_static_defaults(params)
+  _validate_static_defaults(params)
 
   # Check for __config_validate__ hook and create validator if present
   validators: dict[str, Any] = {}
@@ -813,6 +865,9 @@ def _create_class_config[T](
       **params,
     ),
   )
+  config_cls.__nonfig_target__ = cls
+  config_cls.__nonfig_target_init__ = getattr(cls, "__init__", None)
+  _rebuild_model_namespace(config_cls, cls)
 
   if unresolved_defaults:
     original_init = config_cls.__init__
@@ -851,7 +906,6 @@ def _create_class_config[T](
   # Propagate type parameters for generic classes (PEP 695 or Generic[T] style)
   type_params = _get_type_params(cls)
   if type_params:
-    # Set __type_params__ to make Config subscribable like the original class
     config_cls.__type_params__ = type_params
 
   # Pre-calculate which fields could be nested
@@ -862,7 +916,7 @@ def _create_class_config[T](
 
   # Add the make method directly
   make_method = _create_class_make_method(
-    cls, is_leaf=is_leaf, maybe_nested=maybe_nested
+    cls, config_cls, is_leaf=is_leaf, maybe_nested=maybe_nested
   )
   if unresolved_defaults:
     unresolved = dict(unresolved_defaults)
@@ -884,70 +938,68 @@ def _create_class_config[T](
   return config_cls
 
 
-def _cached_has_nested(
-  data: dict[str, Any],
-  private: dict[str, Any],
-  nested_names: list[str],
-) -> bool:
-  """Return whether a generated Config instance currently needs nesting work."""
-  meta = cast(
-    "tuple[list[tuple[str, bool]], bool] | None",
-    private.get("_nc_meta"),
-  )
-  if meta is not None:
-    return meta[1]
-
-  fields: list[tuple[str, bool]] = []
-  has_nested = False
-  for name in nested_names:
-    nested = is_nested_type(data.get(name))
-    if nested:
-      has_nested = True
-    fields.append((name, nested))
-
-  private["_nc_meta"] = (fields, has_nested)
-  return has_nested
-
-
 def _create_class_make_method[T](
   cls: type[T],
+  config_cls: type[MakeableModel[T]],
   is_leaf: bool = False,
   maybe_nested: set[str] | None = None,
 ) -> Callable[[MakeableModel[T]], T]:
   """Create the make() method for a class Config."""
+  expected_init = cls.__init__
+
   if is_leaf:
 
     def make_leaf(self: MakeableModel[T]) -> T:
-      # Ultra-fast leaf path: direct instantiation from __dict__
-      return cls(**self.__dict__)
+      config_type = type(self)
+      if cls.__init__ is not expected_init or config_type is not config_cls:
+        check_target_freshness_fast(config_type)
+      path = _active_make_path.get()
+      obj_id = id(self)
+      if obj_id in path:
+        type_name = type(self).__name__
+        raise RecursionError(f"Circular reference detected in config: {type_name}")
+      token = _active_make_path.set((*path, obj_id))
+      try:
+        return cls(**self.__dict__)
+      finally:
+        _active_make_path.reset(token)
 
     return make_leaf
 
-  # Specialized nested implementation to avoid runtime loops
-  nested_names = list(maybe_nested or set())
+  nested_names = tuple(maybe_nested or set())
 
   def make_nested(self: MakeableModel[T]) -> T:
-    data = self.__dict__
-    # Optimize access to private storage
-    private = cast("dict[str, Any]", self.__pydantic_private__)
-    has_nested = _cached_has_nested(data, private, nested_names)
+    config_type = type(self)
+    if cls.__init__ is not expected_init or config_type is not config_cls:
+      check_target_freshness_fast(config_type)
+    path = _active_make_path.get()
+    obj_id = id(self)
+    if obj_id in path:
+      type_name = type(self).__name__
+      raise RecursionError(f"Circular reference detected in config: {type_name}")
+    token = _active_make_path.set((*path, obj_id))
+    try:
+      data = self.__dict__
+      updates: dict[str, Any] = {}
+      for name in nested_names:
+        val = data[name]
+        # Fast path: direct .make() call for the common nested-config case,
+        # avoiding recursive_make's isinstance fast-path checks and call overhead.
+        if isinstance(val, MakeableModel):
+          made = val.make()
+        elif val is None or not isinstance(val, int | float | str | bool):
+          made = recursive_make(val)
+        else:
+          made = val
+        if made is not val:
+          updates[name] = made
 
-    # Fast path if no nested objects found
-    if not has_nested:
-      return cls(**data)
+      if not updates:
+        return cls(**data)
 
-    # Calculate updates only for nested fields
-    updates: dict[str, Any] = {}
-    for name in nested_names:
-      value = data[name]
-      made = recursive_make(value)
-      if made is not value:
-        updates[name] = made
-
-    if not updates:
-      return cls(**data)
-
-    return cls(**(data | updates))
+      return cls(**(data | updates))
+    finally:
+      _active_make_path.reset(token)
 
   return make_nested
 
@@ -963,34 +1015,25 @@ def _configurable_function(
     if not overrides and hasattr(func, "Config"):
       return func
 
-    # Check if it's a method (has self parameter)
     sig = inspect.signature(func)
     params_keys = list(sig.parameters.keys())
     skip_first = bool(params_keys and params_keys[0] in ("self", "cls"))
 
-    # Extract only Hyper parameters
     hyper_params = extract_function_hyper_params(func, skip_first=skip_first)
     _reject_configured_positional_only(func, set(hyper_params))
 
-    # Apply overrides if present
     if overrides:
       _apply_wrap_overrides(func, hyper_params, overrides)
 
-    # Create Config class (includes validation hook if present)
     config_cls = _create_function_config(func, hyper_params)
-
-    # Create Type proxy
     type_proxy = _create_type_proxy(func, config_cls)
 
-    # Attach Config and Type directly to the function
     func.Config = config_cls
     func.Type = type_proxy
     _get_config_class_for_type.cache_clear()
 
     if not overrides:
-      # Expose default hyperparameters as attributes on the function
       for name, (_, field_info) in hyper_params.items():
-        # Only expose if we have a concrete default value
         if (
           field_info.default is not None
           and field_info.default is not ...
@@ -998,7 +1041,6 @@ def _configurable_function(
         ):
           setattr(func, name, field_info.default)
 
-    # Return original function (monkey-patched)
     return func
 
 
@@ -1009,7 +1051,6 @@ def _create_function_config(
   """Create a Config class for a function."""
   func_name = getattr(func, "__name__", type(func).__name__)
 
-  # Check for reserved names
   for name in params:
     if name in _ALL_RESERVED_NAMES:
       source = "Pydantic" if name in _RESERVED_PYDANTIC_NAMES else "nonfig"
@@ -1018,13 +1059,9 @@ def _create_function_config(
       )
   _validate_static_defaults(params)
 
-  # The return type is a callable that takes non-Hyper args
   return_type = Callable[..., Any]
-
-  # Create PascalCase config name (my_func -> MyFuncConfig)
   config_name = _to_pascal_case(func_name) + "Config"
 
-  # Create the model dynamically - pyright can't infer the type here
   config_cls = cast(
     "type[MakeableModel[Callable[..., Any]]]",
     create_model(
@@ -1033,18 +1070,18 @@ def _create_function_config(
       **params,
     ),
   )
+  config_cls.__nonfig_target__ = func
+  config_cls.__nonfig_target_init__ = getattr(func, "__init__", None)
+  _rebuild_model_namespace(config_cls, func)
 
-  # Propagate docstring
   if func.__doc__:
     config_cls.__doc__ = f"Configuration for {func.__name__}.\n\n{func.__doc__}"
 
-  # Pre-calculate which fields could be nested
   maybe_nested = calculate_class_make_fields(config_cls)
   is_leaf = not maybe_nested
   config_cls._maybe_nested_fields = maybe_nested
   config_cls._is_always_leaf = is_leaf
 
-  # Add the make method directly
   config_cls.make = _create_function_make_method(
     func, is_leaf=is_leaf, maybe_nested=maybe_nested
   )
@@ -1058,37 +1095,52 @@ def _create_function_make_method(
   maybe_nested: set[str] | None = None,
 ) -> Callable[[MakeableModel[Any]], BoundFunction[Any, Any]]:
   """Create the make() method for a function Config."""
-  # func_name and func_doc are no longer needed here as they are retrieved dynamically by BoundFunction property proxies
-
   if is_leaf:
 
     def make_leaf(self: MakeableModel[Any]) -> BoundFunction[Any, Any]:
-      return BoundFunction(func, **self.__dict__)
+      path = _active_make_path.get()
+      obj_id = id(self)
+      if obj_id in path:
+        type_name = type(self).__name__
+        raise RecursionError(f"Circular reference detected in config: {type_name}")
+      token = _active_make_path.set((*path, obj_id))
+      try:
+        return BoundFunction(func, **self.__dict__)
+      finally:
+        _active_make_path.reset(token)
 
     return make_leaf
 
-  # Specialized nested implementation to avoid runtime loops
-  nested_names = list(maybe_nested or set())
+  nested_names = tuple(maybe_nested or set())
 
   def make_nested(self: MakeableModel[Any]) -> BoundFunction[Any, Any]:
-    data = self.__dict__
-    private = cast("dict[str, Any]", self.__pydantic_private__)
-    has_nested = _cached_has_nested(data, private, nested_names)
+    path = _active_make_path.get()
+    obj_id = id(self)
+    if obj_id in path:
+      type_name = type(self).__name__
+      raise RecursionError(f"Circular reference detected in config: {type_name}")
+    token = _active_make_path.set((*path, obj_id))
+    try:
+      data = self.__dict__
+      updates: dict[str, Any] = {}
+      for name in nested_names:
+        val = data[name]
+        # Fast path: direct .make() call for the common nested-config case.
+        if isinstance(val, MakeableModel):
+          made = val.make()
+        elif val is None or not isinstance(val, int | float | str | bool):
+          made = recursive_make(val)
+        else:
+          made = val
+        if made is not val:
+          updates[name] = made
 
-    if not has_nested:
-      return BoundFunction(func, **data)
+      if not updates:
+        return BoundFunction(func, **data)
 
-    updates: dict[str, Any] = {}
-    for name in nested_names:
-      value = data[name]
-      made = recursive_make(value)
-      if made is not value:
-        updates[name] = made
-
-    if not updates:
-      return BoundFunction(func, **data)
-
-    return BoundFunction(func, **(data | updates))
+      return BoundFunction(func, **(data | updates))
+    finally:
+      _active_make_path.reset(token)
 
   return make_nested
 
@@ -1146,7 +1198,9 @@ def _create_type_proxy(
       specialized_wrapper.__doc__ = func.__doc__
       specialized_wrapper.__module__ = func.__module__
       specialized_wrapper.__signature__ = inspect.signature(func)
+      specialized_wrapper.__wrapped__ = func
       specialized_wrapper.__nonfig_specialized__ = True
+      specialized_wrapper.__nonfig_origin__ = getattr(func, "__nonfig_origin__", func)
 
       # Apply configurable with overrides
       return configurable(specialized_wrapper, overrides=overrides_arg)

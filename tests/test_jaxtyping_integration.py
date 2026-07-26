@@ -52,11 +52,11 @@ def test_jaxtyping_valid():
 def test_jaxtyping_invalid_shape():
   x_bad = jnp.zeros((2, 3, 4))
 
-  with pytest.raises(Exception):  # noqa: B017
+  with pytest.raises(TypeError):
     scale_tensor(x_bad, scale=1.0)
 
   configured_fn = scale_tensor.Config().make()
-  with pytest.raises(Exception):  # noqa: B017
+  with pytest.raises(TypeError):
     configured_fn(x_bad)
 
 
@@ -76,5 +76,5 @@ def test_hyper_with_jaxtyping_metadata():
   # Invalid bias shape caught at runtime
   bias_bad = jnp.ones((4,))
   fn_bad = config_cls(bias=bias_bad).make()
-  with pytest.raises(Exception):  # noqa: B017
+  with pytest.raises(TypeError):
     fn_bad(x)

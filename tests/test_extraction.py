@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal, NewType
+from typing import Annotated, ClassVar, Literal, NewType
 
 from annotated_types import Ge as AnnotatedGe
 from pydantic import ValidationError
@@ -16,6 +16,20 @@ from nonfig.models import BoundFunction
 
 # Define a NewType
 UserId = NewType("UserId", int)
+
+
+def test_class_annotation_namespace_wins_over_enclosing_scope() -> None:
+  Alias = str  # noqa: N806
+
+  class Owner:
+    Alias: ClassVar[type] = int
+
+    def __init__(self, value: Hyper[Alias] = 1) -> None:
+      self.value = value
+
+  configurable(Owner)
+  assert Owner.Config().make().value == 1
+  assert Alias is str
 
 
 def test_new_type_extraction():
@@ -77,7 +91,6 @@ def test_unwrap_hyper_logic():
   # as long as they are not HyperMarker.
   assert inner is int
   # Ge[1] is a constraint, so it should be returned
-  print(f"DEBUG: constraints={constraints}")
   assert len(constraints) == 1
   # nonfig.Ge[...] produces an annotated_types.Ge instance
   assert isinstance(constraints[0], AnnotatedGe)

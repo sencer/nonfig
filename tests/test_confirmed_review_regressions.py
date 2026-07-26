@@ -149,6 +149,26 @@ def test_late_decoration_invalidates_nested_config_lookup_cache() -> None:
   assert Parent.Config().make().child.value == 1
 
 
+def test_late_decoration_invalidates_optional_function_lookup_cache() -> None:
+  class Child:
+    def __init__(self, value: int = 1) -> None:
+      self.value = value
+
+  optional_child = Child | None
+  _get_config_class_for_type.cache_clear()
+  assert _get_config_class_for_type(optional_child) is None
+
+  configurable(Child)
+
+  def use_child(child=DEFAULT):
+    return child
+
+  use_child.__annotations__ = {"child": optional_child, "return": optional_child}
+  configurable(use_child)
+
+  assert use_child.Config().make()().value == 1
+
+
 def test_configurable_rejects_positional_only_config_fields_early() -> None:
   with pytest.raises(ValueError, match="positional-only parameters"):
 

@@ -87,7 +87,7 @@ configured = Encoder.Config(dimensions=128).make()
 assert vars(direct) == vars(configured)
 ```
 
-Dataclasses work too. Keep `@configurable` outermost:
+Dataclasses work too. Always place `@configurable` above `@dataclass` (`@configurable` outermost). Children that declare dataclass fields need `@dataclass` plus outer `@configurable`; empty, method-only, and `ClassVar`-only children remain automatically configurable:
 
 ```python
 from dataclasses import dataclass
@@ -102,6 +102,8 @@ class Dataset:
 
 dataset = Dataset.Config(batch_size=64).make()
 ```
+
+Every call to `config.make()` produces a fresh target instance. Internal caching accelerates schema resolution and class-level candidate-field lookup, but target instances themselves are never cached.
 
 ## Compose real object graphs
 
@@ -569,8 +571,12 @@ assert unflatten_config(flat) == nested
   Pydantic validation.
 - JAX, Flax, jaxtyping, enums, mappings, sequences, and fixed tuples are
   supported.
+- Bound functions expose an immutable `Mapping[str, Any]` (runtime `MappingProxyType`) via `.keywords`.
+- Frozen Configs prevent field reassignment but nested Python containers retain ordinary mutability; configs are hashable iff all field values are hashable.
+- Circular dependencies in nested configs raise a clear `RecursionError`.
+- `dump_payload`, `search_space_payload`, and `nonfig dump --compact` support `compact=True`. Default exact encoding round-trips supported built-in tagged constraints/search hints and preserves default/choices (raising `TypeError` on unsupported custom/opaque metadata directing compact), while lossy compact encoding omits unsupported opaque defaults plus pattern/length/opaque metadata and preserves representable choices and numeric bounds/inclusivity/step/log.
 - Configs forbid unknown fields, catching misspelled overrides early.
-- `Config.make()` is cached and optimized for repeated experiment setup.
+- `Config.make()` produces a fresh target instance on every invocation while generated schemas and class-level candidate-field metadata are cached internally.
 
 Cross-field validation stays next to the class whose invariants it protects:
 
@@ -614,8 +620,8 @@ Configuration belongs outside the hot loop. Build once and reuse the result.
 | `Config(...).make()`   |        ~1.85 µs | Full validation and construction |
 
 The exact numbers vary by machine and object graph. The important property is
-that repeated `make()` calls do not rebuild schemas or repeat Pydantic model
-creation.
+that repeated `make()` calls instantiate fresh target objects without rebuilding
+schemas or recomputing class-level candidate-field metadata.
 
 ## Why nonfig?
 

@@ -89,6 +89,36 @@ def test_function_specialization_via_type():
   assert isinstance(config.b, SpecializedA.Config)
 
 
+def test_original_function_type_accepts_specialized_function_config():
+  @configurable
+  def caller(fn: process.Type = DEFAULT):
+    return fn()
+
+  specialized = process.Type[{"a": 5}]
+  config = specialized.Config()
+
+  assert caller.Config(fn=config).fn is config
+
+
+def test_function_specialization_with_postponed_annotations():
+  namespace: dict[str, object] = {}
+  exec(  # noqa: S102
+    """
+from __future__ import annotations
+from nonfig import Hyper, configurable
+
+@configurable
+def scaled(value: int, scale: Hyper[int] = 1) -> int:
+  return value * scale
+""",
+    namespace,
+  )
+  scaled = namespace["scaled"]
+
+  specialized = scaled.Type[{"scale": 3}]  # type: ignore[attr-defined]
+  assert specialized.Config().make()(4) == 12
+
+
 def test_mixed_value_and_type_overrides():
   """Verify we can mix HP values and Type overrides in one bracket call."""
   spec_client = Client[{"module": ComponentA[{"x": 42}], "other": ComponentA}]

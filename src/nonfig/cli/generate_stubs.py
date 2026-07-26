@@ -19,16 +19,17 @@ from nonfig.stubs import generate_stub_for_file
 logger = logging.getLogger(__name__)
 
 
-def _process_files(files: list[Path]) -> int:
-  """Process a list of Python files and count generated stubs.
+def _process_files(files: list[Path]) -> tuple[int, bool]:
+  """Process files and return the generated count plus whether any failed.
 
   Args:
     files: List of Python files to process
 
   Returns:
-    Number of stub files generated
+    Generated stub count and whether a file failed to generate
   """
   generated_count = 0
+  failed = False
 
   for py_file in files:
     if "__pycache__" in str(py_file):
@@ -44,12 +45,15 @@ def _process_files(files: list[Path]) -> int:
         generated_count += 1
     except SyntaxError as e:
       logger.error("Syntax error in %s: %s", py_file, e)
+      failed = True
     except OSError as e:
       logger.error("I/O error reading %s: %s", py_file, e)
+      failed = True
     except ValueError as e:
       logger.error("Invalid constraint in %s: %s", py_file, e)
+      failed = True
 
-  return generated_count
+  return generated_count, failed
 
 
 def _resolve_paths(pattern: str) -> list[Path]:
@@ -108,9 +112,9 @@ def main(argv: list[str] | None = None) -> int:
 
   logger.debug("Found %d Python file(s) to process", len(files))
 
-  generated_count = _process_files(files)
+  generated_count, failed = _process_files(files)
   logger.info("Generated %d stub file(s)", generated_count)
-  return 0
+  return int(failed)
 
 
 if __name__ == "__main__":

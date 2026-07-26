@@ -44,6 +44,12 @@ jobs:
         source .venv/bin/activate
         basedpyright src/ tests/test_static_typing.py
 
+    - name: Verify stubs
+      if: matrix.python-version == '3.12'
+      run: |
+        source .venv/bin/activate
+        python scripts/verify_stubs.py
+
     - name: Run tests with coverage
       run: |
         source .venv/bin/activate

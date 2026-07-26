@@ -76,4 +76,5 @@ uv.lock
 # AI tool configs
 .gemini/
 .claude/
+.antigravitycli/
 /site

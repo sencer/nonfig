@@ -6,19 +6,21 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import pytest
+
 from nonfig import DEFAULT, Hyper, MakeableModel, configurable
 from nonfig.models import recursive_make
 
 
 @configurable
-class Leaf:
+class LeafItem:
   def __init__(self, value: int = 1):
     self.value = value
 
 
 @configurable
 class Node:
-  def __init__(self, leaf: Hyper[Leaf] = DEFAULT):
+  def __init__(self, leaf: Hyper[LeafItem] = DEFAULT):
     self.leaf = leaf
 
 
@@ -40,11 +42,31 @@ def test_recursive_make_defaults() -> None:
 
   assert isinstance(tree, Tree)
   assert isinstance(tree.node, Node)
-  assert isinstance(tree.node.leaf, Leaf)
+  assert isinstance(tree.node.leaf, LeafItem)
   assert tree.node.leaf.value == 1
 
 
+def test_recursive_make_visited_seeds_active_path() -> None:
+  config = LeafItem.Config()
+
+  with pytest.raises(RecursionError, match="Circular reference"):
+    recursive_make(config, {id(config)})
+
+  @configurable
+  class Holder:
+    def __init__(self, items: Hyper[list[LeafItem]]):
+      self.items = items
+
+  holder = Holder.Config(items=[LeafItem.Config()])
+
+  with pytest.raises(RecursionError, match="Circular reference"):
+    recursive_make(holder, {id(holder.items)})
+
+
 def test_generated_class_make_uses_declared_private_cache() -> None:
+  # The generated make_nested does not write _nc_meta (that field is only
+  # used by the fallback MakeableModel.make() path).  After make(), it should
+  # still be None, and the functional result must be correct.
   config = Tree.Config()
   private = config.__pydantic_private__
 
@@ -54,12 +76,15 @@ def test_generated_class_make_uses_declared_private_cache() -> None:
   tree = config.make()
 
   assert isinstance(tree.node, Node)
-  assert private["_nc_meta"][1] is True
+  # _nc_meta is NOT written by the generated make path — stays None.
+  assert private.get("_nc_meta") is None
   assert "_make_fields" not in private
   assert "_has_nested" not in private
 
 
 def test_generated_function_make_uses_declared_private_cache() -> None:
+  # Same as the class variant: the generated make_nested does not write
+  # _nc_meta, so it remains None even after a successful make() call.
   config = build_node.Config()
   private = config.__pydantic_private__
 
@@ -69,19 +94,20 @@ def test_generated_function_make_uses_declared_private_cache() -> None:
   bound = config.make()
 
   assert isinstance(bound.node, Node)
-  assert private["_nc_meta"][1] is True
+  # _nc_meta is NOT written by the generated make path — stays None.
+  assert private.get("_nc_meta") is None
   assert "_make_fields" not in private
   assert "_has_nested" not in private
 
 
 def test_recursive_make_overrides() -> None:
   """Test that make() recursively instantiates with overrides."""
-  config = Tree.Config(node=Node.Config(leaf=Leaf.Config(value=10)))
+  config = Tree.Config(node=Node.Config(leaf=LeafItem.Config(value=10)))
   tree = config.make()
 
   assert isinstance(tree, Tree)
   assert isinstance(tree.node, Node)
-  assert isinstance(tree.node.leaf, Leaf)
+  assert isinstance(tree.node.leaf, LeafItem)
   assert tree.node.leaf.value == 10
 
 
@@ -124,14 +150,14 @@ def test_recursive_make_generic_sequence() -> None:
   # Note: deque registers as Sequence but we want to confirm it works
   dq = deque([config])
   made_dq = recursive_make(dq)
-  assert isinstance(made_dq, list)  # Should convert to list
+  assert isinstance(made_dq, deque)
   assert isinstance(made_dq[0], Item)
   assert made_dq[0].value == 10
 
   # Test custom Sequence
   seq = MySeq([config])
   made_seq = recursive_make(seq)
-  assert isinstance(made_seq, list)
+  assert isinstance(made_seq, MySeq)
   assert isinstance(made_seq[0], Item)
   assert made_seq[0].value == 10
 

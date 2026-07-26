@@ -1,64 +1,53 @@
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def main() -> None:
-  """Verify stubs by generating them and running basedpyright."""
-  # Ensure dependencies are installed
-  if not shutil.which("nonfig-stubgen"):
-    print(
-      "Error: nonfig-stubgen command not found. Install package in editable mode first."
-    )
+  """Generate and check stubs without touching the working tree."""
+  if shutil.which("basedpyright") is None:
+    print("Error: basedpyright must be installed.")
     sys.exit(1)
-
-  if not shutil.which("basedpyright"):
-    print("Error: basedpyright command not found.")
-    sys.exit(1)
-
-  project_root = Path(__file__).parent.parent
-  examples_dir = project_root / "examples"
-
-  if not examples_dir.exists():
-    print(f"Error: Examples directory not found at {examples_dir}")
-    sys.exit(1)
-
-  print(f"Generating stubs for {examples_dir}...")
-  try:
-    subprocess.run(
-      ["nonfig-stubgen", str(examples_dir)],
-      check=True,
-      capture_output=True,
-      text=True,
-    )
-  except subprocess.CalledProcessError as e:
-    print("Error generating stubs:")
-    print(e.stdout)
-    print(e.stderr)
-    sys.exit(1)
-
-  print("Running basedpyright on examples...")
-  try:
-    # Check all python files in examples
-    result = subprocess.run(
-      ["basedpyright", str(examples_dir), "--level", "error"],
-      check=False,  # We handle return code manually
-      capture_output=True,
-      text=True,
-    )
-
-    if result.returncode != 0:
-      print("Type checking failed:")
-      print(result.stdout)
-      print(result.stderr)
+  root = Path(__file__).parent.parent
+  examples = root / "examples"
+  with tempfile.TemporaryDirectory() as temp:
+    copied = Path(temp) / "examples"
+    shutil.copytree(examples, copied)
+    for stub in copied.rglob("*.pyi"):
+      stub.unlink()
+    env = dict(os.environ, PYTHONPATH=str(root / "src"))
+    try:
+      subprocess.run(
+        [sys.executable, "-m", "nonfig.cli.generate_stubs", str(copied)],
+        check=True,
+        env=env,
+      )
+      subprocess.run(
+        [sys.executable, "-m", "ruff", "format", *copied.rglob("*.pyi")], check=True
+      )
+    except subprocess.CalledProcessError:
       sys.exit(1)
-
-    print("Success! Stubs pass type checking.")
-
-  except Exception as e:  # noqa: BLE001
-    print(f"An error occurred: {e}")
-    sys.exit(1)
+    expected = {
+      p.relative_to(examples): p.read_bytes() for p in examples.rglob("*.pyi")
+    }
+    actual = {p.relative_to(copied): p.read_bytes() for p in copied.rglob("*.pyi")}
+    if actual != expected:
+      print("Error: generated stubs differ from workspace stubs.")
+      sys.exit(1)
+    result = subprocess.run(
+      [
+        "basedpyright",
+        *(str(path) for path in copied.rglob("*.pyi")),
+        "--level",
+        "error",
+      ],
+      check=False,
+      env=env,
+    )
+    sys.exit(result.returncode)
 
 
 if __name__ == "__main__":

@@ -431,3 +431,37 @@ def test_wrap_external_overrides_callable_instance():
   # Overriding a parameter on a callable instance
   config_cls = wrap_external(obj, overrides={"x": int})
   assert "x" in config_cls.model_fields
+
+
+def test_unrelated_same_name_rejection():
+  """Verify that two unrelated classes with identical names in different scopes are rejected."""
+
+  class Target:
+    def __init__(self, val: int = 1):
+      self.val = val
+
+  def create_other():
+    class Target:
+      def __init__(self, val: int = 2):
+        self.val = val
+
+    return Target
+
+  other_target_cls = create_other()
+  assert Target.__name__ == other_target_cls.__name__
+  assert Target is not other_target_cls
+
+  target_config_cls = wrap_external(Target)
+  other_config_cls = wrap_external(other_target_cls)
+
+  @configurable
+  @dataclass
+  class Owner:
+    target: target_config_cls = DEFAULT
+
+  owner1 = Owner.Config(target=target_config_cls(val=10)).make()
+  assert owner1.target.val == 10
+
+  with pytest.raises(ValidationError) as exc_info:
+    Owner.Config(target=other_config_cls(val=20))
+  assert exc_info.value.errors()[0]["loc"] == ("target",)

@@ -9,7 +9,8 @@ from typing import Any, Literal, cast, get_args, get_origin
 
 from pydantic_core import PydanticUndefined
 
-from nonfig.models import MakeableModel
+from nonfig.extraction import has_hyper_marker
+from nonfig.models import HyperMarker, MakeableModel
 
 __all__ = [
   "LogScale",
@@ -140,6 +141,7 @@ class SearchParam:
   metadata: tuple[Any, ...] = ()
   suggested: tuple[Any, ...] = ()
   choices: tuple[Any, ...] = ()
+  tags: tuple[str, ...] = ()
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:
@@ -300,8 +302,18 @@ def _search_param_from_field(field: Any, default: Any) -> SearchParam | None:
 
   metadata: list[Any] = []
   suggested: list[Any] = []
+  extra = getattr(field, "json_schema_extra", None)
+  is_hyper = has_hyper_marker(field.annotation) or bool(
+    isinstance(extra, dict) and cast("dict[str, Any]", extra).get("nonfig_hyper")
+  )
   for meta in getattr(field, "metadata", ()):
-    if isinstance(meta, SuggestedMetadata):
+    if (
+      meta is HyperMarker
+      or (isinstance(meta, type) and issubclass(meta, HyperMarker))
+      or isinstance(meta, HyperMarker)
+    ):
+      is_hyper = True
+    elif isinstance(meta, SuggestedMetadata):
       suggested.extend(meta.metadata)
     else:
       metadata.append(meta)
@@ -315,15 +327,17 @@ def _search_param_from_field(field: Any, default: Any) -> SearchParam | None:
     values["choices"] = choices
 
   meaningful = set(values) - {"annotation", "default"}
-  if not meaningful:
+  if not meaningful and not is_hyper:
     return None
   return SearchParam(**values)
 
 
 def default_search_space(
-  config_or_cls: MakeableModel[Any] | type[MakeableModel[Any]], *, sep: str = "__"
+  config_or_cls: MakeableModel[Any] | type[MakeableModel[Any]],
+  *,
+  sep: str = "__",
 ) -> dict[str, SearchParam]:
-  """Return a flattened search space for a Config class or instance."""
+  """Return searchable fields for a config, including nested containers."""
   result: dict[str, SearchParam] = {}
 
   def walk_value(prefix: str, value: Any) -> None:

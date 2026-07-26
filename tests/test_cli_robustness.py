@@ -32,7 +32,7 @@ def test_cli_ignores_pycache_and_handles_bad_files(
   with caplog.at_level(logging.DEBUG):
     exit_code = main([str(src), "--verbose"])
 
-  assert exit_code == 0
+  assert exit_code == 1
 
   # Check logs
   assert "Skipping cache directory" in caplog.text

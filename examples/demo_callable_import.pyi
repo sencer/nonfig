@@ -5,57 +5,53 @@ Do not edit manually - regenerate with: nonfig-stubgen <path>
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TypedDict, override
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar, Protocol, TypedDict, override
 
-from nonfig import MakeableModel
+from nonfig import MakeableModel as _NCMakeableModel
 
 def helper(data: list[int], func: Callable[[int], float]) -> list[float]: ...
 
-class process:  # noqa: N801
-  """Configurable function.
+class _process_Bound(Protocol):  # noqa: N801
+  """Bound function with hyperparameters as attributes."""
+  @property
+  def keywords(self) -> Mapping[str, Any]: ...
+  @property
+  def multiplier(self) -> float: ...
+  def __call__(self, data: list[int]) -> list[float]: ...
 
-  Call Arguments:
-      data (list[int])
+class _process_ConfigDict(TypedDict, total=False):  # noqa: N801
+  """Configuration dictionary for process.
 
-  Hyperparameters:
+  Configuration:
       multiplier (float)
   """
 
-  class _BoundFunction:
-    """Bound function with hyperparameters as attributes."""
+  multiplier: float
 
-    multiplier: float
-    def __call__(self, data: list[int]) -> list[float]: ...
+class _process_Config(_NCMakeableModel[_process_Bound]):  # noqa: N801
+  """Configuration class for process.
 
-  class ConfigDict(TypedDict, total=False):
-    """Configuration dictionary for process.
+  Configurable function.
 
-    Configuration:
-        multiplier (float)
-    """
+  Configuration:
+      multiplier (float)
+  """
 
-    multiplier: float
-
-  class Config(MakeableModel[_BoundFunction]):
-    """Configuration class for process.
-
-    Configurable function.
+  multiplier: float
+  def __init__(self, *, multiplier: float = ...) -> None: ...
+  """Initialize configuration for process.
 
     Configuration:
         multiplier (float)
     """
 
-    multiplier: float
-    def __init__(self, *, multiplier: float = ...) -> None: ...
-    """Initialize configuration for process.
+  @override
+  def make(self) -> _process_Bound: ...
 
-        Configuration:
-            multiplier (float)
-        """
-
-    @override
-    def make(self) -> process._BoundFunction: ...
-
-  Type = _BoundFunction
-  def __call__(self, data: list[int], multiplier: float = ...) -> list[float]: ...
+class process:  # noqa: N801
+  Type = _process_Bound
+  Config = _process_Config
+  ConfigDict = _process_ConfigDict
+  multiplier: ClassVar[float]
+  def __new__(cls, data: list[int], multiplier: float = ...) -> list[float]: ...

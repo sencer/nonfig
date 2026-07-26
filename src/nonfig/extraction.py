@@ -19,6 +19,7 @@ from types import UnionType
 from typing import (
   Annotated,
   Any,
+  ForwardRef,
   TypeVar,
   Union,
   cast,
@@ -46,6 +47,7 @@ from nonfig.models import (
   HyperMarker,
   LeafMarker,
   MakeableModel,
+  _stale_dataclass_fields,  # pyright: ignore[reportPrivateUsage]
 )
 
 __all__ = [
@@ -140,7 +142,7 @@ def unwrap_hyper(
       m
       for m in metadata
       if not (isinstance(m, type) and issubclass(m, (HyperMarker, LeafMarker)))
-      and not isinstance(m, (LeafMarker, slice, dict))
+      and not isinstance(m, (HyperMarker, LeafMarker, slice, dict))
     )
 
     # Recursively unwrap if inner is also Annotated
@@ -229,7 +231,12 @@ def extract_constraints(
     # This ensures that our resolved constraints (which are applied via FieldInfo)
     # take precedence and aren't overwritten by the original un-resolved ones
     # in the metadata list.
-    if not is_handled_pydantic_constraint:
+    if (
+      not is_handled_pydantic_constraint
+      and item is not HyperMarker
+      and not (isinstance(item, type) and issubclass(item, HyperMarker))
+      and not isinstance(item, HyperMarker)
+    ):
       leftovers.append(item)
 
   return raw_constraints, tuple(leftovers)
@@ -292,7 +299,9 @@ def is_leaf_annotation(type_ann: Any) -> bool:
   return False
 
 
-def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
+def transform_type_for_nesting(  # noqa: PLR0915
+  type_ann: Any, is_leaf: bool = False
+) -> Any:
   """
   Transform a type to allow nested configs.
 
@@ -323,13 +332,15 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
       # For tuple with multiple args like tuple[A, B, C], transform each
       if origin is tuple and len(args) > 1 and args[-1] is not ...:
         transformed = tuple(transform_type_for_nesting(arg) for arg in args)
-        return tuple[transformed]
+        return cast("Any", tuple)[transformed]
       # For homogeneous sequences, transform the inner type but preserve container
       transformed_inner = transform_type_for_nesting(first_arg)
       if origin is list:
-        return list[transformed_inner]
+        return cast("Any", list)[transformed_inner]
       if origin is tuple:
-        return tuple[transformed_inner, ...]
+        return cast("Any", tuple)[transformed_inner, ...]
+      if isinstance(origin, type) and not inspect.isabstract(origin):
+        return cast("Any", origin)[transformed_inner]
       # For abstract types (Sequence, MutableSequence), use list
       return list[transformed_inner]
     return type_ann
@@ -376,26 +387,85 @@ def transform_type_for_nesting(type_ann: Any, is_leaf: bool = False) -> Any:
     return type_ann
 
   # Transform configurable classes to T | T.Config
-  config_cls = _get_config_class(type_ann)
-  if isinstance(config_cls, type) and config_cls is not type_ann:
+  config_cls = _get_config_class(type_ann, resolve_forward_refs=True)
+  if isinstance(config_cls, type) and (
+    config_cls is not type_ann or _is_config_class(type_ann)
+  ):
     from pydantic import ValidatorFunctionWrapHandler, WrapValidator
 
     from nonfig.models import MakeableModel
 
+    target_type = getattr(config_cls, "__nonfig_target__", type_ann)
+
     def _polymorphic_config_validator(
       v: Any, handler: ValidatorFunctionWrapHandler, _: Any
     ) -> Any:
-      # Allow any MakeableModel instance (covariance)
       if isinstance(v, MakeableModel):
-        return v
-      return handler(v)
+        if isinstance(v, config_cls) or issubclass(type(v), config_cls):
+          # An open generic Config (Base.Config) has unresolved field types.
+          # Validate and coerce its fields against the requested concrete
+          # bindings without constructing the target dataclass.
+          if get_args(type_ann):
+            return _coerce_open_generic_config(v, type_ann)
+          return v
+        target = getattr(type(v), "__nonfig_target__", None)
+        if target is not None:
+          # Use get_origin(x) or x: resolves generic aliases to their origin class
+          # (e.g. list[int] -> list) and falls back to x itself for plain types.
+          original_target = getattr(target, "__nonfig_origin__", target)
+          original_target_type = getattr(target_type, "__nonfig_origin__", target_type)
+          raw_target = get_origin(original_target) or original_target
+          raw_target_type = get_origin(original_target_type) or original_target_type
+          if raw_target is raw_target_type:
+            return v
+          if (
+            isinstance(raw_target_type, type)
+            and isinstance(raw_target, type)
+            and issubclass(raw_target, raw_target_type)
+            and _generic_bindings_match(raw_target, type_ann)
+          ):
+            return v
+      if isinstance(v, Mapping) and get_args(type_ann):
+        return _coerce_open_generic_config(config_cls.model_validate(v), type_ann)
+      parsed = handler(v)
+      if isinstance(parsed, config_cls) and get_args(type_ann):
+        return _coerce_open_generic_config(parsed, type_ann)
+      return parsed
 
-    # Use Annotated with WrapValidator to bypass strict type checking for subclasses
+    union_target = (
+      target_type
+      if isinstance(target_type, type)
+      else (Any if isinstance(type_ann, str) else type_ann)
+    )
+    if union_target is config_cls or _is_config_class(type_ann):
+      return Annotated[config_cls, WrapValidator(_polymorphic_config_validator)]
     return Annotated[
-      type_ann | config_cls, WrapValidator(_polymorphic_config_validator)
+      config_cls | union_target, WrapValidator(_polymorphic_config_validator)
     ]
 
   return type_ann
+
+
+def _coerce_open_generic_config(value: MakeableModel[Any], type_ann: Any) -> Any:
+  """Validate an open Config's fields using concrete generic bindings."""
+  from pydantic import ConfigDict, PydanticUserError, TypeAdapter
+
+  origin = get_origin(type_ann)
+  bindings = dict(zip(_class_type_params(origin), get_args(type_ann), strict=True))
+  updates: dict[str, Any] = {}
+  for name, field in type(value).model_fields.items():
+    annotation = _substitute_typevars(field.annotation, bindings)
+    if field.metadata:
+      annotation = Annotated[annotation, *field.metadata]
+    current = getattr(value, name)
+    try:
+      adapter = TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True))
+    except PydanticUserError as error:
+      if error.code != "type-adapter-config-unused":
+        raise
+      adapter = TypeAdapter(annotation)
+    updates[name] = adapter.validate_python(current)
+  return value.model_copy(update=updates)
 
 
 @functools.lru_cache(maxsize=128)
@@ -409,15 +479,12 @@ def _get_config_class_for_type(
   | frozenset[Any]
   | None
 ):
-  """Cached helper for types."""
   # Handle Union types recursively (return the first member that has a Config)
   origin = get_origin(cls)
-  from types import UnionType
-  from typing import Union
 
-  if origin is Union or isinstance(cls, UnionType):
+  if origin is Union or origin is UnionType or isinstance(cls, UnionType):
     for arg in get_args(cls):
-      config_cls = _get_config_class(arg)
+      config_cls = _get_config_class(arg, resolve_forward_refs=True)
       if config_cls:
         return config_cls
     return None
@@ -432,15 +499,31 @@ def _get_config_class_for_type(
   if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
     return config_cls
 
-  # Allow polymorphic assignment if the class itself is already a generated Config class
-  if isinstance(cls, type) and issubclass(cls, MakeableModel):
-    return cls
-
   return None
+
+
+def _is_config_class(val: Any) -> bool:
+  if not isinstance(val, type):
+    return False
+  from nonfig.models import MakeableModel
+
+  try:
+    if issubclass(val, MakeableModel):
+      return True
+  except TypeError:
+    pass
+  return hasattr(val, "__nonfig_target__")
+
+
+def _is_internal_frame(frame: Any) -> bool:
+  mod_name = frame.f_globals.get("__name__", "")
+  return mod_name == "nonfig" or mod_name.startswith("nonfig.")
 
 
 def _get_config_class(
   value: Any,
+  *,
+  resolve_forward_refs: bool = False,
 ) -> (
   type[MakeableModel[Any]]
   | tuple[Any, ...]
@@ -450,45 +533,76 @@ def _get_config_class(
   | None
 ):
   """Get the Config class for a field type or default value, if available."""
-  # Handle Annotated
-  if get_origin(value) is Annotated:
-    return _get_config_class(get_args(value)[0])
-
-  # Optimization: early return for common primitive types
-  if value is None:
+  if value is None or (isinstance(value, type) and value in {int, float, str, bool}):
     return None
 
-  # Handle UnionType and other type-like objects
-  from types import GenericAlias, UnionType
-
-  if (
-    isinstance(value, type | UnionType | GenericAlias) or get_origin(value) is not None
-  ):
-    if value in {int, float, str, bool}:
+  # Only annotation paths may evaluate forward references. Defaults can be arbitrary
+  # strings and must remain inert.
+  if resolve_forward_refs and isinstance(value, str | ForwardRef):
+    ref_name = value.__forward_arg__ if isinstance(value, ForwardRef) else value
+    if not ref_name:
       return None
-    return _get_config_class_for_type(value)
+    try:
+      frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
+      while frame and _is_internal_frame(frame):
+        frame = frame.f_back
+      if frame:
+        try:
+          resolved = eval(ref_name, frame.f_globals, frame.f_locals)  # noqa: S307
+        except Exception:
+          resolved = None
 
-  # Instances of MakeableModel
+        if isinstance(resolved, type):
+          return _get_config_class(resolved)
+    except (ValueError, AttributeError):
+      pass
+    return None
+
+  # Handle Annotated
+  origin = get_origin(value)
+  if origin is Annotated or getattr(origin, "__name__", "") == "Annotated":
+    return _get_config_class(
+      get_args(value)[0], resolve_forward_refs=resolve_forward_refs
+    )
+
+  # Handle direct MakeableModel subclass or configurable class with .Config
+  if isinstance(value, type):
+    if _is_config_class(value):
+      return value
+    config_cls = getattr(value, "Config", None)
+    if _is_config_class(config_cls):
+      return config_cls
+
+  # Handle instances of MakeableModel
   from nonfig.models import MakeableModel
 
   if isinstance(value, MakeableModel):
     return type(value)
 
-  # Callables with a .Config attribute (e.g. @configurable functions)
-  if not callable(value):
-    # Check for collections of configurable items (tuples, lists, etc.)
-    # We only handle them if they are non-empty and all elements are configurable
-    if (
-      isinstance(value, tuple | list | set | frozenset)
-      and value
-      and all(_get_config_class(v) is not None for v in value)
-    ):
-      return value  # Return the value itself to indicate it's configurable
-    return None
+  # Handle configurable functions / callables
+  if callable(value) and hasattr(value, "Config"):
+    config_cls = getattr(value, "Config", None)
+    if _is_config_class(config_cls):
+      return config_cls
 
-  config_cls = getattr(value, "Config", None)
-  if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
-    return config_cls
+  # Check for collections of configurable items (tuples, lists, etc.)
+  if (
+    isinstance(value, tuple | list | set | frozenset)
+    and value
+    and all(
+      _get_config_class(v, resolve_forward_refs=resolve_forward_refs) is not None
+      for v in value
+    )
+  ):
+    return value
+
+  # Only call _get_config_class_for_type for type-like objects
+  from types import GenericAlias, UnionType
+
+  if (
+    isinstance(value, type | UnionType | GenericAlias) or get_origin(value) is not None
+  ) and not isinstance(value, list | set):
+    return _get_config_class_for_type(value)
 
   return None
 
@@ -567,14 +681,14 @@ def _handle_default_sentinel(
     )
 
   # DEFAULT sentinel - instantiate the type's Config if available
-  config_cls = _get_config_class(field_type)
+  config_cls = _get_config_class(field_type, resolve_forward_refs=True)
   actual_overrides = overrides
 
   # If overrides are present for this field, they take precedence
   if overrides and param_name in overrides:
     # Get the overridden type (might be a Config or a configurable class)
     overridden_type = overrides[param_name]
-    config_cls = _get_config_class(overridden_type)
+    config_cls = _get_config_class(overridden_type, resolve_forward_refs=True)
     # The overrides passed to _instantiate_default_config should be the nested ones
     _, _, _, actual_overrides = unwrap_hyper(overridden_type)
 
@@ -595,7 +709,7 @@ def _handle_default_sentinel(
         # Fixed-size tuple. Try to instantiate each element if it's configurable.
         element_configs = []
         for i, arg in enumerate(args):
-          arg_config_cls = _get_config_class(arg)
+          arg_config_cls = _get_config_class(arg, resolve_forward_refs=True)
           if arg_config_cls is not None:
             element_configs.append((i, arg_config_cls))
           else:
@@ -607,7 +721,8 @@ def _handle_default_sentinel(
           def tuple_default_factory() -> tuple[Any, ...]:
             return tuple(
               _instantiate_default_config(config_cls, f"{param_name}[{i}]")
-              if (config_cls := _get_config_class(arg)) is not None
+              if (config_cls := _get_config_class(arg, resolve_forward_refs=True))
+              is not None
               else arg
               for i, arg in enumerate(args)
             )
@@ -658,21 +773,11 @@ def create_field_info(  # noqa: PLR0913
   func_name: str | None = None,
   *,
   is_leaf: bool = False,
+  is_hyper: bool = False,
   overrides: dict[str, Any] | None = None,
   default_factory: Callable[[], Any] | None = None,
 ) -> tuple[Any, FieldInfo]:
-  """Create a Pydantic FieldInfo from extracted parameter information.
-
-  Args:
-    param_name: Name of the parameter.
-    field_type: Type of the parameter.
-    default_value: Default value from signature.
-    constraints: Extracted constraints (Ge, Le, etc).
-    func_name: Optional name of the function for error reporting.
-    is_leaf: If True, force the field to be a leaf (skip transformation).
-    overrides: Optional dictionary of overrides to apply to the default config.
-    default_factory: Optional factory for dataclass fields with default_factory.
-  """
+  """Create a Pydantic FieldInfo from extracted parameter information."""
   # Check for existing FieldInfo in constraints (e.g., Hyper[int, Field(description=...)])
   existing_field_info = next(
     (item for item in constraints if isinstance(item, FieldInfo)),
@@ -686,6 +791,14 @@ def create_field_info(  # noqa: PLR0913
   constraint_kwargs = validate_constraint_conflicts(
     raw_constraints, param_name, func_name
   )
+  is_hyper_field = (
+    is_hyper
+    or has_hyper_marker(field_type)
+    or any(
+      (isinstance(c, type) and issubclass(c, HyperMarker)) or isinstance(c, HyperMarker)
+      for c in constraints
+    )
+  )
 
   # Transform type for nested configs
   transformed_type = transform_type_for_nesting(field_type, is_leaf=is_leaf)
@@ -696,14 +809,23 @@ def create_field_info(  # noqa: PLR0913
     # Remove existing FieldInfo from leftovers to avoid duplication
     leftovers = tuple(x for x in leftovers if x is not existing_field_info)
 
+  if is_hyper_field:
+    leftovers = (*leftovers, HyperMarker)
+
   # Re-apply non-constraint metadata (e.g. jaxtyping info)
   if leftovers:
     transformed_type = Annotated[transformed_type, *leftovers]
 
   # Handle default value
   if default_factory is not None:
-    field_info = Field(default_factory=default_factory, **constraint_kwargs)
-    return (transformed_type, _merge_field_info(field_info, existing_field_info))
+    field_info = Field(
+      default_factory=default_factory, validate_default=True, **constraint_kwargs
+    )
+    field_info = _merge_field_info(field_info, existing_field_info)
+    return (
+      transformed_type,
+      _merge_field_info(field_info, Field(validate_default=True)),
+    )
 
   if default_value is inspect.Parameter.empty:
     # Required field
@@ -738,12 +860,31 @@ def create_field_info(  # noqa: PLR0913
   return (transformed_type, _merge_field_info(field_info, existing_field_info))
 
 
+def _resolve_annotation(
+  annotation: Any,
+  globalns: dict[str, Any],
+  localns: dict[str, Any] | None = None,
+) -> Any:
+  holder = type("_NonfigAnnotation", (), {"__annotations__": {"value": annotation}})
+  try:
+    return get_type_hints(
+      holder,
+      globalns=globalns,
+      localns=localns,
+      include_extras=True,
+    )["value"]
+  except Exception:
+    return annotation
+
+
 @functools.lru_cache(maxsize=256)
 def get_type_hints_safe(obj: Any) -> dict[str, Any]:
   """Get type hints with fallback for forward references.
 
   Note: Cached for performance. The obj must be hashable (functions/classes are).
   """
+  ns: dict[str, Any] = {}
+  base_obj = obj
   try:
     # Unwrap decorators (like jaxtyping, beartype) to get the original function
     # This ensures we get the correct __globals__ for resolving types
@@ -773,16 +914,24 @@ def get_type_hints_safe(obj: Any) -> dict[str, Any]:
 
       if "Hyper" not in ns:
         ns["Hyper"] = NCHyper
-      if "Leaf" not in ns:
+      if "Leaf" not in ns and not (
+        globalns and "Leaf" in globalns and isinstance(globalns["Leaf"], type)
+      ):
         ns["Leaf"] = NCLeaf
       if "Overrides" not in ns:
         ns["Overrides"] = NCOverrides
 
+    for type_param in getattr(base_obj, "__type_params__", ()):
+      ns.setdefault(type_param.__name__, type_param)
+
     # Use base_obj for get_type_hints to get original annotations
     return get_type_hints(base_obj, globalns=ns, include_extras=True)
   except Exception:
-    # Fallback to annotations without resolution
-    return getattr(obj, "__annotations__", {})
+    # Per-annotation fallback: attempt to resolve each annotation individually
+    return {
+      name: _resolve_annotation(annotation, ns)
+      for name, annotation in getattr(base_obj, "__annotations__", {}).items()
+    }
 
 
 def _class_type_params(cls: type[Any]) -> tuple[Any, ...]:
@@ -878,7 +1027,7 @@ def _resolve_generic_bindings(cls: type[Any]) -> dict[Any, Any]:
         (
           candidate
           for candidate in aliases
-          if (get_origin(candidate) or candidate) is base
+          if (get_origin(candidate) or candidate) is (get_origin(base) or base)
         ),
         base,
       )
@@ -906,19 +1055,46 @@ def _resolve_generic_bindings(cls: type[Any]) -> dict[Any, Any]:
   return bindings
 
 
+def _generic_bindings_match(target: type[Any], annotation: Any) -> bool:
+  """Return whether *target* resolves the bindings requested by *annotation*."""
+  origin = get_origin(annotation)
+  args = get_args(annotation)
+  if not isinstance(origin, type) or not args:
+    return True
+  return all(
+    _resolve_generic_bindings(target).get(param) == arg
+    for param, arg in zip(_class_type_params(origin), args, strict=True)
+  )
+
+
 def _typing_namespaces(owner: type[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
   module = sys.modules.get(owner.__module__)
   globalns = dict(vars(module)) if module is not None else {}
-  from nonfig.typedefs import Hyper, Leaf, Overrides
+  from nonfig.typedefs import (
+    Hyper as NCHyper,
+    Leaf as NCLeaf,
+    Overrides as NCOverrides,
+  )
 
-  globalns.setdefault("Hyper", Hyper)
-  globalns.setdefault("Leaf", Leaf)
-  globalns.setdefault("Overrides", Overrides)
+  if "Hyper" not in globalns:
+    globalns["Hyper"] = NCHyper
+  if "Leaf" not in globalns:
+    globalns["Leaf"] = NCLeaf
+  if "Overrides" not in globalns:
+    globalns["Overrides"] = NCOverrides
+
   localns = dict(vars(owner))
   localns.setdefault(owner.__name__, owner)
-  localns.update({
-    getattr(param, "__name__", str(param)): param for param in _class_type_params(owner)
-  })
+  for param in _class_type_params(owner):
+    localns.setdefault(getattr(param, "__name__", str(param)), param)
+
+  frame = inspect.currentframe()
+  while frame and _is_internal_frame(frame):
+    frame = frame.f_back
+  if frame:
+    for name, value in frame.f_locals.items():
+      localns.setdefault(name, value)
+
   return globalns, localns
 
 
@@ -952,15 +1128,11 @@ def _owner_type_hints(owner: type[Any], obj: Any) -> dict[str, Any]:
       localns=localns,
       include_extras=True,
     )
-  except Exception as error:
-    annotations = getattr(obj, "__annotations__", {})
-    if _class_type_params(owner) and any(
-      isinstance(value, str) for value in annotations.values()
-    ):
-      raise TypeError(
-        f"Cannot resolve annotations for generic class {owner.__qualname__}: {error}"
-      ) from error
-    return annotations
+  except Exception:
+    return {
+      name: _resolve_annotation(annotation, globalns, localns)
+      for name, annotation in getattr(obj, "__annotations__", {}).items()
+    }
 
 
 def _init_owner(cls: type[Any]) -> type[Any]:
@@ -991,20 +1163,42 @@ def _extract_dataclass_params(
   unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, tuple[Any, FieldInfo]]:
   """Extract parameters from a dataclass."""
+  if not (
+    cls.__dict__.get("__nonfig_specialized__")
+    or getattr(cls, "__nonfig_specialized__", False)
+  ):
+    missing_dc_fields = _stale_dataclass_fields(cls)
+
+    if missing_dc_fields:
+      missing_str = ", ".join(sorted(set(missing_dc_fields)))
+      raise TypeError(
+        f"Stale dataclass inheritance detected in class '{cls.__name__}': field(s) '{missing_str}' "
+        + f"are defined on '{cls.__name__}' or its bases but missing from dataclass fields. "
+        + f"Apply @dataclass to '{cls.__name__}' and parent classes."
+      )
+
   params: dict[str, tuple[Any, FieldInfo]] = {}
   bindings = _resolve_generic_bindings(cls)
   hints: dict[str, Any] = {}
+
   for owner in reversed(cls.mro()):
     if owner is object or not inspect.get_annotations(owner, eval_str=False):
       continue
     hints.update(_owner_type_hints(owner, owner))
 
-  for field in dataclasses.fields(cls):
-    # Skip non-init fields
+  real_fields = {field.name for field in dataclasses.fields(cls)}
+  for field in cls.__dataclass_fields__.values():
     if not field.init:
       continue
 
     field_type = _substitute_typevars(hints.get(field.name, field.type), bindings)
+    # dataclasses.fields() omits both pseudo-field kinds; keep InitVars, not ClassVars.
+    if field.name not in real_fields and not isinstance(
+      field_type, dataclasses.InitVar
+    ):
+      continue
+    if isinstance(field_type, dataclasses.InitVar):
+      field_type = field_type.type
     unresolved = _unresolved_typevars(field_type)
     if (
       unresolved
@@ -1040,6 +1234,7 @@ def _extract_dataclass_params(
       constraints,
       class_name,
       is_leaf=is_leaf,
+      is_hyper=has_hyper_marker(field_type),
       overrides=overrides,
       default_factory=default_factory,
     )
@@ -1107,6 +1302,7 @@ def _extract_init_params(  # noqa: PLR0914
       constraints,
       class_name,
       is_leaf=is_leaf,
+      is_hyper=has_hyper_marker(field_type),
       overrides=overrides,
     )
 
@@ -1191,7 +1387,7 @@ def extract_function_hyper_params(
     # Check for implicit hyper:
     # - annotation is itself a Config/configurable type
     # - default is DEFAULT, MakeableModel, or configurable item
-    if not is_hyper and _get_config_class(field_type):
+    if not is_hyper and _get_config_class(field_type, resolve_forward_refs=True):
       is_hyper = True
 
     if not is_hyper and (
@@ -1212,6 +1408,7 @@ def extract_function_hyper_params(
       constraints,
       func_name,
       is_leaf=is_leaf,
+      is_hyper=is_hyper,
       overrides=overrides,
     )
 

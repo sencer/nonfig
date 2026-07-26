@@ -5,71 +5,65 @@ Do not edit manually - regenerate with: nonfig-stubgen <path>
 
 from __future__ import annotations
 
-from typing import TypedDict, override
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, ClassVar, Protocol, TypedDict, override
 
-from nonfig import MakeableModel
+from nonfig import MakeableModel as _NCMakeableModel
 
 ResultDict = dict[str, list[DataPoint]]
 MAX_WINDOW: int = ...
 
+@dataclass
 class DataPoint:
   x: float
   y: float
 
-class analyze:  # noqa: N801
-  """Analyze data points.
+class _analyze_Bound(Protocol):  # noqa: N801
+  """Bound function with hyperparameters as attributes."""
+  @property
+  def keywords(self) -> Mapping[str, Any]: ...
+  @property
+  def window(self) -> int: ...
+  def __call__(self, data: list[DataPoint]) -> ResultDict: ...
+
+class _analyze_ConfigDict(TypedDict, total=False):  # noqa: N801
+  """Configuration dictionary for analyze.
+
+  Configuration:
+      window (int)
+  """
+
+  window: int
+
+class _analyze_Config(_NCMakeableModel[_analyze_Bound]):  # noqa: N801
+  """Configuration class for analyze.
+
+  Analyze data points.
 
   Uses:
   - DataPoint (local class) in parameter and return type
   - ResultDict (local type alias) in return type
   - MAX_WINDOW (module constant) as default
 
-  Call Arguments:
-      data (list[DataPoint])
-
-  Hyperparameters:
+  Configuration:
       window (int)
   """
 
-  class _BoundFunction:
-    """Bound function with hyperparameters as attributes."""
-
-    window: int
-    def __call__(self, data: list[DataPoint]) -> ResultDict: ...
-
-  class ConfigDict(TypedDict, total=False):
-    """Configuration dictionary for analyze.
+  window: int
+  def __init__(self, *, window: int = ...) -> None: ...
+  """Initialize configuration for analyze.
 
     Configuration:
         window (int)
     """
 
-    window: int
+  @override
+  def make(self) -> _analyze_Bound: ...
 
-  class Config(MakeableModel[_BoundFunction]):
-    """Configuration class for analyze.
-
-    Analyze data points.
-
-    Uses:
-    - DataPoint (local class) in parameter and return type
-    - ResultDict (local type alias) in return type
-    - MAX_WINDOW (module constant) as default
-
-    Configuration:
-        window (int)
-    """
-
-    window: int
-    def __init__(self, *, window: int = ...) -> None: ...
-    """Initialize configuration for analyze.
-
-        Configuration:
-            window (int)
-        """
-
-    @override
-    def make(self) -> analyze._BoundFunction: ...
-
-  Type = _BoundFunction
-  def __call__(self, data: list[DataPoint], window: int = ...) -> ResultDict: ...
+class analyze:  # noqa: N801
+  Type = _analyze_Bound
+  Config = _analyze_Config
+  ConfigDict = _analyze_ConfigDict
+  window: ClassVar[int]
+  def __new__(cls, data: list[DataPoint], window: int = ...) -> ResultDict: ...

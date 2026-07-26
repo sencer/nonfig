@@ -52,9 +52,10 @@ def test_process_files_exceptions(tmp_path: Path, caplog):
       SyntaxError("Bad syntax"),
     ]
 
-    count = _process_files([f1, f2, f3])
+    count, failed = _process_files([f1, f2, f3])
 
     assert count == 0
+    assert failed
     assert "I/O error reading" in caplog.text
     assert "Invalid constraint in" in caplog.text
     assert "Syntax error in" in caplog.text
@@ -66,8 +67,9 @@ def test_process_files_skips(tmp_path: Path):
   test_file = tmp_path / "test_foo.py"
 
   with patch("nonfig.cli.generate_stubs.generate_stub_for_file") as mock_gen:
-    count = _process_files([cache_file, test_file])
+    count, failed = _process_files([cache_file, test_file])
     assert count == 0
+    assert not failed
     mock_gen.assert_not_called()
 
 

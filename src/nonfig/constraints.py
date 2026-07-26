@@ -20,6 +20,7 @@ Example:
 
 # pyright: reportUnknownMemberType=false
 
+import math
 import re
 from typing import Any, Literal, cast, get_args, get_origin
 
@@ -359,7 +360,39 @@ def validate_constraint_conflicts(
       elif key in {"le", "lt", "max_length"}:
         resolved[key] = min(cast("list[Any]", val))
       elif key == "multiple_of":
-        resolved[key] = val[-1]
+        val_list = cast("list[Any]", val)
+        unique_vals = list(dict.fromkeys(val_list))
+        if all(
+          isinstance(item, int) and not isinstance(item, bool) and item > 0
+          for item in unique_vals
+        ):
+          resolved[key] = math.lcm(*unique_vals)
+          continue
+        if len(unique_vals) == 1:
+          resolved[key] = unique_vals[0]
+        else:
+          sorted_vals = sorted(
+            unique_vals, key=lambda x: (str(getattr(x, "__class__", type)), str(x))
+          )
+          vals_str = ", ".join(str(v) for v in sorted_vals)
+          raise ValueError(
+            f"Conflicting constraints for '{param_name}'{context}: multiple_of has incompatible "
+            + f"values [{vals_str}]. Multiple distinct MultipleOf constraints cannot be merged. "
+            + "Use a single MultipleOf constraint."
+          )
+      elif key == "pattern":
+        val_list = cast("list[Any]", val)
+        unique_patterns = list(dict.fromkeys(val_list))
+        if len(unique_patterns) == 1:
+          resolved[key] = unique_patterns[0]
+        else:
+          sorted_patterns = sorted(unique_patterns, key=str)
+          pats_str = ", ".join(repr(p) for p in sorted_patterns)
+          raise ValueError(
+            f"Conflicting constraints for '{param_name}'{context}: pattern has incompatible "
+            + f"values [{pats_str}]. Multiple distinct Pattern constraints cannot be merged. "
+            + "Use a single Pattern constraint."
+          )
       else:
         resolved[key] = val[-1]
     else:

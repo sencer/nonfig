@@ -15,6 +15,9 @@ def build_parser() -> argparse.ArgumentParser:
 
   dump = subparsers.add_parser("dump", help="Dump script config and search space.")
   dump.add_argument("script_path")
+  dump.add_argument(
+    "--compact", action="store_true", help="Output compact search JSON payload."
+  )
 
   help_config = subparsers.add_parser(
     "help-config", help="Show script config fields and defaults."
@@ -35,7 +38,11 @@ def main(argv: list[str] | None = None) -> Any:
   spec = script.load(args.script_path)
 
   if args.command == "dump":
-    print(json.dumps(script.dump_payload(spec), indent=2, sort_keys=True))
+    print(
+      json.dumps(
+        script.dump_payload(spec, compact=args.compact), indent=2, sort_keys=True
+      )
+    )
     return None
 
   if args.command == "help-config":

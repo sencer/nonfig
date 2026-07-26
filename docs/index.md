@@ -74,21 +74,21 @@ config = Optimizer.Config(lr=0.001)
 opt = config.make()  # Returns Optimizer instance
 ```
 
-For dataclasses, apply `@configurable` after `@dataclass` for full IDE support:
+For dataclasses, always place `@configurable` above `@dataclass` (`@configurable` outermost). Children that declare dataclass fields need `@dataclass` plus outer `@configurable`; empty, method-only, and `ClassVar`-only children remain automatically configurable:
 
 ```python
 from dataclasses import dataclass
 from nonfig import configurable
 
 
+@configurable
 @dataclass
 class Model:
   hidden_size: int = 128
   dropout: float = 0.1
-
-
-Model = configurable(Model)  # Full autocomplete!
 ```
+
+Every call to `.make()` produces a fresh target instance. Internal caching applies to generated schemas and class-level candidate-field metadata, never caching created target instances.
 
 ### Functions with Hyper
 
@@ -221,10 +221,10 @@ nested path or list index and raise `ValueError`.
 
 ### Inheritance & Propagation
 
-`nonfig` supports automatic inheritance. If you inherit from a `@configurable` class, the subclass is automatically made configurable.
+`nonfig` supports automatic inheritance. If you inherit from a `@configurable` class, the subclass is automatically made configurable. Children that declare dataclass fields need `@dataclass` with outer `@configurable`; empty, method-only, and `ClassVar`-only children remain automatic.
 
 Furthermore, `nonfig` uses **Smart Parameter Propagation**:
-1.  For **dataclasses**, inheritance of configurable fields works natively based on standard Python rules.
+1.  For **dataclasses**, inheritance of configurable fields works natively based on standard Python rules; only children declaring fields need `@dataclass` with outer `@configurable`.
 2.  For **standard classes**, if your subclass accepts `**kwargs` in `__init__`, `nonfig` automatically walks the MRO (Method Resolution Order) and pulls in all configurable parameters from all base classes into the Subclass's Config.
 3.  This works seamlessly across deep inheritance hierarchies.
 4.  If you explicitly define a parameter in the Subclass, it overrides the Base parameter.
@@ -644,8 +644,8 @@ Model.Config.model_validate_json(json_string)
 | :--- | :--- | :--- |
 | **Raw Instantiation** | ~0.15us | Baseline Python class |
 | **Direct Call** | ~0.09us | Zero overhead on decorated function |
-| **`Config.make()`** | ~0.17us | Cached factory call (Function) |
-| **`Config.make()`** | ~0.29us | Cached factory call (Class) |
+| **`Config.make()`** | ~0.17us | Fresh function-target construction |
+| **`Config.make()`** | ~0.29us | Fresh class-target construction |
 | **Reused `make()`** | ~0.17us | Hot path: repeatedly calling make() |
 | **Full lifecycle** | ~1.85us | `Config(...).make()` |
 
@@ -684,8 +684,13 @@ keyword and forwards them positionally.
 
 ## Advanced Topics
 
-- **Circular dependencies** in nested configs are detected at decoration time.
-- **Cycle detection** in `recursive_make` prevents infinite loops at runtime.
+- **Mutability & Hashability**: Config models created by `nonfig` are frozen (`frozen=True`). Frozen Configs prevent field reassignment but nested Python containers retain ordinary mutability; configs are hashable iff all field values are hashable, enabling use in set collections or as dictionary keys. Target instances materialized via `.make()` retain their natural target mutability and hashability behavior. `BoundFunction` hyperparameter attributes are read-only.
+- **Runtime RecursionError**: Cycle detection in `MakeableModel.make()` and `recursive_make()` uses active `ContextVar` path tracking to catch circular references across nested Config objects and container types (`list`, `dict`, `tuple`, `set`, `frozenset`, `Sequence`, `Mapping`), raising a clear `RecursionError`.
+- **Exact vs. Lossy Compact Search JSON**: When dumping hyperparameter search payloads via `dump_payload(spec, compact=...)`, `search_space_payload`, or `nonfig dump --compact`:
+  - **Default exact encoding** (`compact=False`): Round-trips supported built-in tagged constraints/search hints and preserves default/choices; unsupported custom/opaque metadata raises `TypeError` directing compact.
+  - **Lossy compact encoding** (`compact=True`): Omits unsupported opaque defaults plus pattern, length, and opaque metadata while preserving representable choices and numeric bounds/inclusivity/step/log.
+- **BoundFunction keywords**: `.keywords` property returns an immutable `Mapping[str, Any]` mapping (runtime `MappingProxyType`).
+- **Fresh Instantiation**: `make()` returns a new target object instance every time while schema definitions are cached.
 - **Reserved names**: Descriptive errors when clashing with Pydantic or nonfig internals.
 - **Thread safety**: Concurrent config creation is fully supported.
 

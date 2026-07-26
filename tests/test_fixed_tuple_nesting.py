@@ -47,12 +47,10 @@ def test_fixed_size_tuple_override():
 
 
 def test_mixed_tuple_fallback():
-  """Verify that if one element is not configurable, it falls back to empty tuple (or whatever Pydantic does)."""
+  """Verify that a mixed tuple retains the legacy empty-tuple fallback."""
 
   @configurable
   def mixed_process(c: tuple[int, ComponentA] = DEFAULT):
     return c
 
-  config = mixed_process.Config()
-  # Since int is not configurable, it should fall back to empty tuple
-  assert config.c == ()
+  assert mixed_process.Config().c == ()

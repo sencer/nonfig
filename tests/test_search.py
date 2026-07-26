@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
+from dataclasses import dataclass
+from typing import ClassVar as CV, Literal  # noqa: N817
 
+from pydantic import Field
 import pytest
 
 from nonfig import (
@@ -92,6 +94,22 @@ class SearchCategoricalModel:
   ) -> None:
     self.method = method
     self.mode = mode
+
+
+def test_hyper_marker_preserves_callable_json_schema_extra() -> None:
+  def customize(schema: dict[str, object]) -> None:
+    schema["custom"] = True
+
+  @configurable
+  class Model:
+    def __init__(
+      self,
+      value: Hyper[int, Field(json_schema_extra=customize)] = 1,
+    ) -> None:
+      self.value = value
+
+  assert Model.Config.model_json_schema()["properties"]["value"]["custom"] is True
+  assert "value" in default_search_space(Model.Config())
 
 
 def test_flatten_and_unflatten_nested_dict() -> None:
@@ -218,3 +236,16 @@ def test_default_search_space_infers_literal_choices() -> None:
   assert space["method"].suggested == ()
   assert space["mode"].default == "fast"
   assert space["mode"].choices == ("fast", "slow")
+
+
+def test_classvar_alias_does_not_make_a_child_inherit_parent_config() -> None:
+  @configurable
+  @dataclass
+  class Base:
+    value: int = 1
+
+  @configurable
+  class Child(Base):
+    marker: CV[int] = 1
+
+  assert type(Child.Config().make()) is Child

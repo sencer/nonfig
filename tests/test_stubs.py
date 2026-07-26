@@ -179,6 +179,7 @@ def test_generate_function_stub():
   )
   code = _generate_function_stub(info, set(), configurable_names=set())
   assert "class _my_func_Bound(Protocol):" in code
+  assert "def keywords(self) -> Mapping[str, Any]: ..." in code
   assert "class _my_func_Config(_NCMakeableModel[_my_func_Bound]):" in code
   assert "class my_func:" in code
   assert "def __new__(cls, data: list, window: int = ...) -> float: ..." in code
@@ -400,9 +401,9 @@ def test_main_handles_syntax_errors(tmp_path: Path):
   bad_file = test_dir / "bad_syntax.py"
   bad_file.write_text("def broken( # invalid syntax")
 
-  # Should not crash, just skip the file
+  # Report the failure without crashing.
   exit_code = main([str(test_dir)])
-  assert exit_code == 0
+  assert exit_code == 1
 
 
 def test_main_skips_test_files(tmp_path: Path):
@@ -943,7 +944,8 @@ class TestImportFiltering:
     assert "List" not in content
     # assert "Dict" not in content  # Skipped because TypedDict contains Dict
     assert "Optional" not in content
-    assert "Any" not in content
+    assert "Any" in content
+    assert "Mapping" in content
     assert "OrderedDict" not in content
     assert "Ge" not in content
     assert "Le" not in content
