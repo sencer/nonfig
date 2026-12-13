@@ -1,6 +1,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import pytest
+
 from nonfig import DEFAULT, Hyper, configurable
 
 
@@ -37,8 +39,8 @@ def test_class_bracket_specialization():
 
   config = specialized.Config()
   # Check that it automatically used SubA's config for both
-  assert "SubAConfig" in str(type(config.module))
-  assert "SubAConfig" in str(type(config.other))
+  assert type(config.module) is SubA.Config
+  assert type(config.other) is SubA.Config
 
   instance = config.make()
   assert isinstance(instance.module, SubA)
@@ -197,3 +199,115 @@ def test_double_specialization_is_independent():
   assert cfg2.inner.x == 20
   # Spec1 must not be mutated by creating Spec2
   assert spec1.Config().inner.x == 10
+
+
+def test_slice_overrides_for_configurable_function() -> None:
+  """Verify fn.Type['param': val] slice override syntax."""
+
+  @configurable
+  def moving_average(window: Hyper[int] = 5, multiplier: Hyper[float] = 1.0) -> float:
+    return window * multiplier
+
+  @configurable
+  class Strategy:
+    def __init__(
+      self,
+      long_ma: moving_average.Type["window":100, "multiplier":2.0] = DEFAULT,  # noqa: F821
+    ):
+      self.long_ma = long_ma
+
+  cfg = Strategy.Config()
+  assert cfg.long_ma.window == 100
+  assert cfg.long_ma.multiplier == 2.0
+
+  strat = cfg.make()
+  assert strat.long_ma() == 200.0
+
+  # A partial mapping is relative to the field's preset, like for classes.
+  custom_cfg = Strategy.Config(long_ma={"window": 50})
+  assert custom_cfg.long_ma.window == 50
+  assert custom_cfg.long_ma.multiplier == 2.0
+  assert custom_cfg.make().long_ma() == 100.0
+
+  custom_cfg2 = Strategy.Config(long_ma={"window": 50, "multiplier": 3.0})
+  assert custom_cfg2.make().long_ma() == 150.0
+
+
+def test_slice_overrides_for_configurable_class() -> None:
+  """Verify Class['param': val] slice specialization syntax."""
+
+  @configurable
+  class Optimizer:
+    def __init__(self, lr: Hyper[float] = 0.01, beta: Hyper[float] = 0.9):
+      self.lr = lr
+      self.beta = beta
+
+  fast_opt = Optimizer["lr":0.001, "beta":0.95]
+  opt = fast_opt.Config().make()
+  assert opt.lr == 0.001
+  assert opt.beta == 0.95
+
+  @configurable
+  class Trainer:
+    def __init__(self, optimizer: Optimizer["lr":1e-4] = DEFAULT):  # noqa: F821
+      self.optimizer = optimizer
+
+  trainer_cfg = Trainer.Config()
+  assert trainer_cfg.optimizer.lr == 1e-4
+  assert trainer_cfg.make().optimizer.lr == 1e-4
+
+
+def test_overrides_deprecation_warning() -> None:
+  """Verify that Overrides[T, ...] emits a DeprecationWarning."""
+  from nonfig.typedefs import Overrides
+
+  @configurable
+  def dummy_fn(x: Hyper[int] = 1) -> int:
+    return x
+
+  with pytest.deprecated_call():
+    _ = Overrides[dummy_fn.Type, "x":10]
+
+
+@configurable
+def scaled(
+  x: int,
+  k: Hyper[int] = 1,
+  items: Hyper[list[int]] = [1],  # noqa: B006 - checks each call gets a fresh copy
+) -> tuple[int, list[int]]:
+  return x * k, items
+
+
+def test_specialized_function_accepts_hyperparameters_by_position() -> None:
+  preset = scaled.Type["k":5]
+
+  assert preset(2)[0] == 10
+  assert preset(2, 3)[0] == 6
+  assert preset(2, k=3)[0] == 6
+
+
+def test_specialized_function_treats_explicit_default_as_preset_default() -> None:
+  preset = scaled.Type["k":5]
+
+  assert preset(2, k=DEFAULT)[0] == 10
+  assert preset(2, DEFAULT)[0] == 10
+
+
+def test_specialized_function_gives_each_call_fresh_mutable_defaults() -> None:
+  preset = scaled.Type["k":5]
+
+  first = preset(1)[1]
+  first.append(99)
+
+  assert preset(1)[1] == [1]
+
+
+def test_identical_presets_are_one_object_regardless_of_key_order() -> None:
+  @configurable
+  class Pair:
+    def __init__(self, a: Hyper[int] = 0, b: Hyper[int] = 0) -> None:
+      self.a, self.b = a, b
+
+  assert Pair["a":1, "b":2] is Pair["b":2, "a":1]
+  assert Pair["b":2]["a":1] is Pair["a":1, "b":2]
+  assert Pair["a":1, "b":2].Config() == Pair["b":2, "a":1].Config()

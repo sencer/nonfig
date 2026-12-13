@@ -27,6 +27,7 @@ from typing import (
   get_origin,
   get_type_hints,
 )
+import warnings
 
 from annotated_types import (
   BaseMetadata,
@@ -396,10 +397,13 @@ def transform_type_for_nesting(  # noqa: PLR0915
     from nonfig.models import MakeableModel
 
     target_type = getattr(config_cls, "__nonfig_target__", type_ann)
+    is_function_target = callable(target_type) and not isinstance(target_type, type)
 
     def _polymorphic_config_validator(
       v: Any, handler: ValidatorFunctionWrapHandler, _: Any
     ) -> Any:
+      if is_function_target and not isinstance(v, MakeableModel | Mapping):
+        return _coerce_function_value(v, config_cls, target_type)
       if isinstance(v, MakeableModel):
         if isinstance(v, config_cls) or issubclass(type(v), config_cls):
           # An open generic Config (Base.Config) has unresolved field types.
@@ -425,18 +429,28 @@ def transform_type_for_nesting(  # noqa: PLR0915
             and _generic_bindings_match(raw_target, type_ann)
           ):
             return v
-      if isinstance(v, Mapping) and get_args(type_ann):
-        return _coerce_open_generic_config(config_cls.model_validate(v), type_ann)
+      if isinstance(v, Mapping):
+        # Validate mappings against the Config directly: errors then point at
+        # the nested field (``optimizer.lr``) instead of at union branches.
+        parsed = config_cls.model_validate(v)
+        if get_args(type_ann):
+          return _coerce_open_generic_config(parsed, type_ann)
+        return parsed
       parsed = handler(v)
       if isinstance(parsed, config_cls) and get_args(type_ann):
         return _coerce_open_generic_config(parsed, type_ann)
       return parsed
 
-    union_target = (
-      target_type
-      if isinstance(target_type, type)
-      else (Any if isinstance(type_ann, str) else type_ann)
-    )
+    _polymorphic_config_validator.__nonfig_nested__ = True  # pyright: ignore[reportFunctionMemberAccess]
+
+    if is_function_target:
+      # Bound functions are the "instances" of a configurable function. The
+      # validator above decides which callables are acceptable.
+      union_target: Any = Callable[..., Any]
+    elif isinstance(target_type, type):
+      union_target = target_type
+    else:
+      union_target = Any if isinstance(type_ann, str) else type_ann
     if union_target is config_cls or _is_config_class(type_ann):
       return Annotated[config_cls, WrapValidator(_polymorphic_config_validator)]
     return Annotated[
@@ -444,6 +458,42 @@ def transform_type_for_nesting(  # noqa: PLR0915
     ]
 
   return type_ann
+
+
+def is_nested_config_validator(item: Any) -> bool:
+  """Return whether ``item`` is the validator nonfig generates for nested fields."""
+  func = getattr(item, "func", None)
+  return bool(getattr(func, "__nonfig_nested__", False))
+
+
+def _function_origin(func: Any) -> Any:
+  """Return the undecorated, unspecialized function behind ``func``."""
+  return getattr(func, "__nonfig_origin__", func)
+
+
+def _coerce_function_value(
+  value: Any, config_cls: type[MakeableModel[Any]], target: Any
+) -> Any:
+  """Validate a non-Config value for a field holding a configurable function.
+
+  Accepts a function already bound by ``Config.make()`` and the configurable
+  function itself (or one of its specializations), which becomes its default
+  Config so that the field stays serializable.
+  """
+  from nonfig.models import BoundFunction
+
+  origin = _function_origin(target)
+  if isinstance(value, BoundFunction):
+    if _function_origin(value.func) is origin:
+      return value
+  elif callable(value) and _function_origin(value) is origin:
+    value_config: Any = getattr(value, "Config", None)
+    return value_config() if _is_config_class(value_config) else config_cls()
+  name = getattr(origin, "__qualname__", repr(origin))
+  raise ValueError(
+    f"Expected {name}, a Config or mapping for it, or a function bound by its "
+    + f"Config.make(); got {type(value).__name__}"
+  )
 
 
 def _coerce_open_generic_config(value: MakeableModel[Any], type_ann: Any) -> Any:
@@ -752,6 +802,12 @@ def _handle_default_sentinel(
     return (transformed_type, Field(default_factory=set, **constraint_kwargs))
 
   # DEFAULT used with non-Config type - this is an error
+  if isinstance(field_type, str | ForwardRef):
+    raise TypeError(
+      f"Cannot resolve the annotation of parameter '{param_name}': "
+      + f"{getattr(field_type, '__forward_arg__', field_type)!r}. Names used in "
+      + "annotations must be defined when the class or function is decorated."
+    )
   type_name = getattr(field_type, "__name__", str(field_type))
   raise TypeError(
     f"DEFAULT can only be used with nested Config types, but parameter '{param_name}' has type '{type_name}'. Use a concrete default value instead."
@@ -811,6 +867,9 @@ def create_field_info(  # noqa: PLR0913
 
   if is_hyper_field:
     leftovers = (*leftovers, HyperMarker)
+  if is_leaf:
+    # Recorded on the field so that make() passes the value through as is.
+    leftovers = (*leftovers, LeafMarker)
 
   # Re-apply non-constraint metadata (e.g. jaxtyping info)
   if leftovers:
@@ -867,12 +926,14 @@ def _resolve_annotation(
 ) -> Any:
   holder = type("_NonfigAnnotation", (), {"__annotations__": {"value": annotation}})
   try:
-    return get_type_hints(
-      holder,
-      globalns=globalns,
-      localns=localns,
-      include_extras=True,
-    )["value"]
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", DeprecationWarning)
+      return get_type_hints(
+        holder,
+        globalns=globalns,
+        localns=localns,
+        include_extras=True,
+      )["value"]
   except Exception:
     return annotation
 
@@ -925,7 +986,9 @@ def get_type_hints_safe(obj: Any) -> dict[str, Any]:
       ns.setdefault(type_param.__name__, type_param)
 
     # Use base_obj for get_type_hints to get original annotations
-    return get_type_hints(base_obj, globalns=ns, include_extras=True)
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", DeprecationWarning)
+      return get_type_hints(base_obj, globalns=ns, include_extras=True)
   except Exception:
     # Per-annotation fallback: attempt to resolve each annotation individually
     return {

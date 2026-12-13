@@ -71,7 +71,8 @@ Most `nonfig` programs use only three concepts:
 
 The original class remains an ordinary class. You can instantiate it directly or
 go through its generated Config when you need validation, serialization,
-composition, or tooling.
+composition, or tooling. Direct construction resolves `DEFAULT` too, so
+`Model()` builds its nested components just like `Model.Config().make()`.
 
 ```python
 @configurable
@@ -87,7 +88,10 @@ configured = Encoder.Config(dimensions=128).make()
 assert vars(direct) == vars(configured)
 ```
 
-Dataclasses work too. Always place `@configurable` above `@dataclass` (`@configurable` outermost). Children that declare dataclass fields need `@dataclass` plus outer `@configurable`; empty, method-only, and `ClassVar`-only children remain automatically configurable:
+Dataclasses work too. Always place `@configurable` above `@dataclass`
+(`@configurable` outermost). Children that declare dataclass fields need
+`@dataclass` plus outer `@configurable`; empty, method-only, and `ClassVar`-only
+children remain automatically configurable:
 
 ```python
 from dataclasses import dataclass
@@ -103,7 +107,11 @@ class Dataset:
 dataset = Dataset.Config(batch_size=64).make()
 ```
 
-Every call to `config.make()` produces a fresh target instance. Internal caching accelerates schema resolution and class-level candidate-field lookup, but target instances themselves are never cached.
+Every call to `config.make()` produces a fresh target instance. Internal caching
+accelerates schema resolution and class-level candidate-field lookup, but target
+instances themselves are never cached. To share runtime instances across
+multiple fields, use `nonfig.make_graph(config)` (see [Tree versus Graph
+Instantiation](#tree-versus-graph-instantiation)).
 
 ## Compose real object graphs
 
@@ -112,9 +120,6 @@ nested Config. `DEFAULT` constructs that Config from the component's own
 defaults.
 
 ```python
-from nonfig import Overrides
-
-
 @configurable
 class DataLoader:
   def __init__(self, batch_size: int = 32, shuffle: bool = True):
@@ -128,7 +133,7 @@ class Trainer:
     self,
     epochs: int = 10,
     loader: DataLoader = DEFAULT,
-    optimizer: Overrides[Optimizer, "lr":1e-3] = DEFAULT,
+    optimizer: Optimizer["lr": 1e-3] = DEFAULT,
   ):
     self.epochs = epochs
     self.loader = loader
@@ -146,11 +151,16 @@ assert trainer.loader.batch_size == 128
 assert trainer.optimizer.lr == 3e-4
 ```
 
-A nested field accepts a dictionary, the component's Config, or an already
-constructed component. This makes Configs pleasant at file boundaries without
-forcing the rest of your application to know about configuration machinery.
-`Overrides` gives a nested component a context-specific default without fixing
-it permanently:
+A nested field accepts a dictionary, the component's Config (or a subclass's
+Config), or an already constructed component. This makes Configs pleasant at file
+boundaries without forcing the rest of your application to know about
+configuration machinery.
+
+`Optimizer["lr": 1e-3]` is a *preset*: the same component with different
+defaults in this one place. It is spelled the same way for classes and
+functions (`normalize.Type["scale": 2.0]`), and `Optimizer[{"lr": 1e-3}]` means
+the same thing. A partial dictionary keeps the preset's other defaults, and the
+object you get back is a plain `Optimizer`:
 
 ```python
 default_config = Trainer.Config()
@@ -158,6 +168,74 @@ assert default_config.optimizer.lr == 1e-3
 
 custom_config = Trainer.Config(optimizer={"lr": 0.1})
 assert custom_config.optimizer.lr == 0.1
+
+assert type(default_config.make().optimizer) is Optimizer
+```
+
+Linters read the inside of an annotation as type expressions: ruff reports
+`"lr"` as an undefined name (F821), and with `from __future__ import annotations`
+its UP037 autofix removes the quotes. Name a preset outside the annotation to
+avoid both. The generated stubs resolve the name to the original type:
+
+```python
+FastOptimizer = Optimizer["lr": 1e-3]
+
+
+@configurable
+class FastTrainer:
+  def __init__(self, optimizer: FastOptimizer = DEFAULT):
+    self.optimizer = optimizer
+
+
+assert FastTrainer.Config().optimizer.lr == 1e-3
+```
+
+### Tree versus Graph Instantiation
+
+`nonfig` supports two instantiation models depending on your needs:
+
+- **`config.make()` (Tree Model, Default)**: Every occurrence of a nested Config
+  creates a fresh target instance. Independent instances avoid unintended shared
+  state, and cycles raise `RecursionError`.
+- **`nonfig.make_graph(config)` (Graph Model, Opt-in)**: Multiple references to
+  the same Config identity (`cfg1 is cfg2`) are constructed once, so every
+  reference points to the same runtime object (`app.primary is app.replica`).
+
+`make_graph` uses ordinary target constructor calls, so `__new__`, metaclass
+`__call__`, and `__init__` receive the configured arguments normally. It
+supports acyclic graphs and rejects cycles in Config references or containers
+with `CircularDependencyError`; break the cycle or construct and wire those
+runtime objects manually. Serialization remains Config serialization:
+`model_dump()` and `model_dump_json()` serialize Config data, while
+`make_graph()` only constructs runtime objects after configuration is loaded.
+
+```python
+from nonfig import make_graph
+
+
+@configurable
+class Database:
+  def __init__(self, uri: str = "sqlite://"):
+    self.uri = uri
+
+
+@configurable
+class App:
+  def __init__(self, primary: Database = DEFAULT, replica: Database = DEFAULT):
+    self.primary = primary
+    self.replica = replica
+
+
+shared_db = Database.Config(uri="postgres://localhost:5432")
+app_cfg = App.Config(primary=shared_db, replica=shared_db)
+
+# Tree: separate instances
+tree_app = app_cfg.make()
+assert tree_app.primary is not tree_app.replica
+
+# Graph: shared instance
+graph_app = make_graph(app_cfg)
+assert graph_app.primary is graph_app.replica
 ```
 
 Configs are ordinary Pydantic models:
@@ -218,6 +296,54 @@ assert space["lr"].suggested == (
 Available constraints include `Ge`, `Gt`, `Le`, `Lt`, `MinLen`, `MaxLen`,
 `MultipleOf`, and `Pattern`. Literal fields automatically become categorical
 search choices.
+
+When called with a Config class, `default_search_space` does not execute a
+field's `default_factory`; it raises `ValueError` and asks for a Config instance
+instead. Constructing the instance runs the factory once, after which search
+space discovery follows the resulting value:
+
+```python
+space = default_search_space(Training.Config())
+```
+
+### Relational Constraints and Trial Hydration
+
+Search spaces frequently involve cross-field relations (e.g. `fast_period <
+slow_period`). Use `SearchConstraint` to declare relations between paths or
+between a path and a literal value:
+
+```python
+from nonfig import SearchConstraint, align_to_step, hydrate_config
+
+
+@configurable
+class Indicator:
+  def __init__(
+    self,
+    fast_period: Hyper[int, Ge[1]] = 12,
+    slow_period: Hyper[int, Ge[1]] = 26,
+  ):
+    self.fast_period = fast_period
+    self.slow_period = slow_period
+
+
+constraint = SearchConstraint("fast_period", "<", "slow_period")
+
+# Validate trial dictionary or config:
+constraint.validate({"fast_period": 10, "slow_period": 20})
+
+# Hydrate a config from flat trial updates with automatic constraint checks:
+hydrated = hydrate_config(
+  Indicator.Config,
+  {"fast_period": 12, "slow_period": 26},
+  constraints=[constraint],
+)
+indicator = hydrated.make()
+```
+
+For stepped float intervals (e.g. Optuna suggestions requiring `(high - low)` to
+be an exact multiple of `step`), `align_to_step(low, high, step)` computes the
+aligned upper bound via Decimal floor division.
 
 ## Configure functions without capturing runtime data
 
@@ -327,9 +453,8 @@ holder = ComponentHolder.Config().make()
 assert isinstance(holder.value, Component)
 ```
 
-Generic children are currently field-preserving. Adding methods is fine, but a
-child that replaces `__init__` cannot have its new Config fields represented
-soundly in static stubs; stub generation emits a warning.
+A child may also replace `__init__`: its Config then has the new signature's
+fields, at runtime and in the generated stubs.
 
 ### Describe a component graph with a dictionary
 
@@ -366,8 +491,10 @@ assert isinstance(experiment.optimizer, Adam)
 assert experiment.optimizer.lr == 3e-4
 ```
 
-Overrides may be nested, so a compact declaration can name an entire reusable
-application topology:
+Overrides may be nested, and presets compose (`Experiment[a][b]` is
+`Experiment[a | b]`), so a compact declaration can name an entire reusable
+application topology. A preset is not a new runtime type: its Config builds an
+`Experiment`, and identical presets are the same object.
 
 ```python
 FastAdamExperiment = Experiment[
@@ -511,13 +638,18 @@ if __name__ == "__main__":
 Inspect, edit, and run it from the shell:
 
 ```bash
+python train.py epochs=100 lr=0.001   # the script handles its own command line
+python train.py --help                # usage plus every config field and default
+
 nonfig help-config train.py
 nonfig dump train.py > config.json
-nonfig run train.py epochs=100 lr=0.001
+nonfig run train.py --config config.json epochs=100
 ```
 
-Dot notation reaches nested fields. Search metadata is available to tooling
-without importing a second schema language.
+Dot notation reaches nested fields (`optimizer.lr=0.001`). Invalid values and
+misspelled keys are reported without a traceback (`error: Unknown config field
+'epoch'; did you mean 'epochs'?`) and exit with status 2. Search metadata is
+available to tooling without importing a second schema language.
 
 ## Keep IDEs and type checkers in the loop
 
@@ -533,6 +665,20 @@ The stubs include Config constructors, nested types, keyword-only fields,
 function proxies, `make()` return types, and generic inheritance bindings.
 Regenerate them whenever public signatures change.
 
+What a type checker sees depends on where you look from. In the module that
+defines a component, `@configurable` leaves the class a plain class, so
+annotations, subclassing, `isinstance`, and direct construction all type-check,
+but `Component.Config` is dynamic there (Python's type system cannot let a
+decorator add an attribute to a class). Modules that import the component see
+`.Config`, nested fields, presets, and `make()` fully typed through the stubs.
+Configurable functions are typed in both places.
+
+Stub generation follows imports into sibling modules and installed packages
+(reading their source, never importing them), so subclasses of imported
+components, fields they inherit, and imported field types are described
+exactly. A library that publishes configurable components should ship its
+generated stubs.
+
 For a generic class, stubs reserve `Class[T]` for normal Python type
 specialization. Dictionary topology remains available and statically described
 for non-generic classes.
@@ -541,10 +687,12 @@ for non-generic classes.
 
 Load JSON, TOML, or YAML into the same generated model:
 
+<!-- readme-test: skip (reads files) -->
 ```python
-from nonfig import load_json, load_toml, load_yaml
+from nonfig import load_config, load_json, load_toml, load_yaml
 
 
+any_config = Trainer.Config(**load_config("trainer.yaml"))
 json_config = Trainer.Config(**load_json("trainer.json"))
 toml_config = Trainer.Config(**load_toml("trainer.toml"))
 yaml_config = Trainer.Config(**load_yaml("trainer.yaml"))
@@ -576,6 +724,8 @@ assert unflatten_config(flat) == nested
 - Circular dependencies in nested configs raise a clear `RecursionError`.
 - `dump_payload`, `search_space_payload`, and `nonfig dump --compact` support `compact=True`. Default exact encoding round-trips supported built-in tagged constraints/search hints and preserves default/choices (raising `TypeError` on unsupported custom/opaque metadata directing compact), while lossy compact encoding omits unsupported opaque defaults plus pattern/length/opaque metadata and preserves representable choices and numeric bounds/inclusivity/step/log.
 - Configs forbid unknown fields, catching misspelled overrides early.
+- Configs pickle, including presets and nested Configs, so they can be sent to
+  worker processes as-is.
 - `Config.make()` produces a fresh target instance on every invocation while generated schemas and class-level candidate-field metadata are cached internally.
 
 Cross-field validation stays next to the class whose invariants it protects:
@@ -596,18 +746,23 @@ class Range:
 
 ## Which tool should I use?
 
-| Goal                                        | Use                                   |
-| ------------------------------------------- | ------------------------------------- |
-| Validate and serialize a class              | `@configurable` and `.Config`         |
-| Construct a nested default                  | `field: Component = DEFAULT`          |
-| Mark a searchable value                     | `Hyper[T, ...]`                       |
-| Fix a reusable generic type                 | `class Child(Base[Type]): pass`       |
-| Declare a concrete component graph          | `Root[{"field": Component}]`          |
-| Combine generic and topology specialization | Put the named child in the dictionary |
-| Configure an external API                   | `wrap_external(...)`                  |
-| Keep an object outside Config machinery     | `Leaf[T]`                             |
-| Configure a function dependency             | `function.Type`                       |
-| Expose a script as a CLI                    | `script.run(...)`                     |
+| Goal                                        | Use                                            |
+| ------------------------------------------- | ---------------------------------------------- |
+| Validate and serialize a class              | `@configurable` and `.Config`                  |
+| Construct a nested default                  | `field: Component = DEFAULT`                   |
+| Override nested defaults in type hints      | `Component["key": val]` or `fn.Type["key": val]` |
+| Mark a searchable value                     | `Hyper[T, ...]`                                |
+| Cross-field search constraints              | `SearchConstraint(left, op, right)`            |
+| Hydrate config from trial updates           | `hydrate_config(config, updates)`              |
+| Instantiate fresh tree (default)            | `config.make()`                                |
+| Share object identities in an acyclic graph  | `make_graph(config)`                           |
+| Fix a reusable generic type                 | `class Child(Base[Type]): pass`                |
+| Declare a concrete component graph          | `Root[{"field": Component}]`                   |
+| Combine generic and topology specialization | Put the named child in the dictionary          |
+| Configure an external API                   | `wrap_external(...)`                           |
+| Keep an object outside Config machinery     | `Leaf[T]`                                      |
+| Configure a function dependency             | `function.Type`                                |
+| Expose a script as a CLI                    | `script.run(...)`                              |
 
 ## Performance
 

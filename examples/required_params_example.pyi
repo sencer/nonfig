@@ -6,12 +6,17 @@ Do not edit manually - regenerate with: nonfig-stubgen <path>
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, ClassVar, Protocol, Self, TypedDict, overload, override
+from typing import Any, ClassVar, Self, TypedDict, overload, override
 
 from nonfig import DEFAULT, MakeableModel as _NCMakeableModel
 
-class _train_model_Bound(Protocol):  # noqa: N801
+class _train_model_Bound:  # noqa: N801
   """Bound function with hyperparameters as attributes."""
+
+  Type = _train_model_Bound  # noqa: F821
+  Config = _train_model_Config  # noqa: F821
+  ConfigDict = _train_model_ConfigDict  # noqa: F821
+  def __new__(cls, learning_rate: float, epochs: int = ...) -> dict[str, float]: ...
   @property
   def keywords(self) -> Mapping[str, Any]: ...
   @property
@@ -19,6 +24,8 @@ class _train_model_Bound(Protocol):  # noqa: N801
   @property
   def epochs(self) -> int: ...
   def __call__(self) -> dict[str, float]: ...
+  @classmethod
+  def __class_getitem__(cls, item: Any) -> type[Self]: ...
 
 class _train_model_ConfigDict(TypedDict, total=False):  # noqa: N801
   """Configuration dictionary for train_model.
@@ -58,6 +65,8 @@ class train_model:  # noqa: N801
   Type = _train_model_Bound
   Config = _train_model_Config
   ConfigDict = _train_model_ConfigDict
+  @classmethod
+  def __class_getitem__(cls, item: Any) -> Any: ...
   epochs: ClassVar[int]
   def __new__(cls, learning_rate: float, epochs: int = ...) -> dict[str, float]: ...
 
@@ -115,13 +124,13 @@ class OptionalOptimizer:
   momentum: float
   def __init__(self, learning_rate: float = ..., momentum: float = ...) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...
 
 class Model:
   """Model using nested config with DEFAULT.
 
   Configuration:
-      optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict)
+      optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict | OptionalOptimizer)
       hidden_size (int)
   """
 
@@ -129,11 +138,15 @@ class Model:
     """Configuration dictionary for Model.
 
     Configuration:
-        optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict)
+        optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict | OptionalOptimizer)
         hidden_size (int)
     """
 
-    optimizer: OptionalOptimizer.Config | OptionalOptimizer.ConfigDict
+    optimizer: (
+      _NCMakeableModel[OptionalOptimizer]
+      | OptionalOptimizer.ConfigDict
+      | OptionalOptimizer
+    )
     hidden_size: int
 
   class OverridesDict(TypedDict, total=False):
@@ -150,37 +163,37 @@ class Model:
     Model using nested config with DEFAULT.
 
     Configuration:
-        optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict)
+        optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict | OptionalOptimizer)
         hidden_size (int)
     """
 
-    optimizer: OptionalOptimizer.Config | OptionalOptimizer.ConfigDict
+    optimizer: _NCMakeableModel[OptionalOptimizer] | OptionalOptimizer
     hidden_size: int
     def __init__(
       self,
       *,
-      optimizer: OptionalOptimizer.Config | OptionalOptimizer.ConfigDict = DEFAULT,
+      optimizer: _NCMakeableModel[OptionalOptimizer]
+      | OptionalOptimizer.ConfigDict
+      | OptionalOptimizer = DEFAULT,
       hidden_size: int = ...,
     ) -> None: ...
     """Initialize configuration for Model.
 
         Configuration:
-            optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict)
+            optimizer (OptionalOptimizer.Config | OptionalOptimizer.ConfigDict | OptionalOptimizer)
             hidden_size (int)
         """
 
     @override
     def make(self) -> Model: ...
 
-  optimizer: OptionalOptimizer.Config | OptionalOptimizer.ConfigDict
+  optimizer: OptionalOptimizer
   hidden_size: int
   def __init__(
-    self,
-    optimizer: OptionalOptimizer.Config | OptionalOptimizer.ConfigDict = DEFAULT,
-    hidden_size: int = ...,
+    self, optimizer: OptionalOptimizer = DEFAULT, hidden_size: int = ...
   ) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...
 
 class RequiredOptimizer:
   """Optimizer with required learning rate.
@@ -240,13 +253,13 @@ class RequiredOptimizer:
   momentum: float
   def __init__(self, learning_rate: float, momentum: float = ...) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...
 
 class Pipeline:
   """Pipeline that requires an optimizer config (no default).
 
   Configuration:
-      optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict)
+      optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict | RequiredOptimizer)
       learning_rate_scale (float)
   """
 
@@ -254,11 +267,15 @@ class Pipeline:
     """Configuration dictionary for Pipeline.
 
     Configuration:
-        optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict)
+        optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict | RequiredOptimizer)
         learning_rate_scale (float)
     """
 
-    optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict
+    optimizer: (
+      _NCMakeableModel[RequiredOptimizer]
+      | RequiredOptimizer.ConfigDict
+      | RequiredOptimizer
+    )
     learning_rate_scale: float
 
   class OverridesDict(TypedDict, total=False):
@@ -275,43 +292,45 @@ class Pipeline:
     Pipeline that requires an optimizer config (no default).
 
     Configuration:
-        optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict)
+        optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict | RequiredOptimizer)
         learning_rate_scale (float)
     """
 
-    optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict
+    optimizer: _NCMakeableModel[RequiredOptimizer] | RequiredOptimizer
     learning_rate_scale: float
     @overload
     def __init__(
       self,
       *,
-      optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict,
+      optimizer: _NCMakeableModel[RequiredOptimizer]
+      | RequiredOptimizer.ConfigDict
+      | RequiredOptimizer,
       learning_rate_scale: float = ...,
     ) -> None: ...
     @overload
     def __init__(
       self,
       *,
-      optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict = ...,
+      optimizer: _NCMakeableModel[RequiredOptimizer]
+      | RequiredOptimizer.ConfigDict
+      | RequiredOptimizer = ...,
       learning_rate_scale: float = ...,
     ) -> None: ...
     def __init__(self, **_kwargs: Any) -> None: ...
     """Initialize configuration for Pipeline.
 
         Configuration:
-            optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict)
+            optimizer (RequiredOptimizer.Config | RequiredOptimizer.ConfigDict | RequiredOptimizer)
             learning_rate_scale (float)
         """
 
     @override
     def make(self) -> Pipeline: ...
 
-  optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict
+  optimizer: RequiredOptimizer
   learning_rate_scale: float
   def __init__(
-    self,
-    optimizer: RequiredOptimizer.Config | RequiredOptimizer.ConfigDict,
-    learning_rate_scale: float = ...,
+    self, optimizer: RequiredOptimizer, learning_rate_scale: float = ...
   ) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...

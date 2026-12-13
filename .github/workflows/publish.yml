@@ -5,31 +5,73 @@ on:
     types: [published]
 
 jobs:
-  publish:
-    name: Publish to PyPI
+  verify-build:
+    name: Verify release commit and build distributions
     runs-on: ubuntu-latest
     permissions:
-      id-token: write  # Mandatory for Trusted Publishing
+      contents: read
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.12"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-    - name: Install uv
-      run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
 
-    - name: Build package
-      run: |
-        uv venv
-        source .venv/bin/activate
-        uv pip install build
-        python -m build
+      - name: Install dependencies
+        run: uv sync --extra dev
 
-    - name: Publish to PyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Run linter
+        run: uv run ruff check src/ tests/
+
+      - name: Run type checker
+        run: uv run basedpyright src/  # tests/test_static_typing.py type-checks itself under pytest
+
+      - name: Verify generated stubs
+        run: uv run python scripts/verify_stubs.py
+
+      - name: Run tests with coverage
+        run: uv run pytest --cov=src --cov-report=term-missing
+
+      - name: Build distributions
+        run: uv build
+
+      - name: Smoke test built wheel
+        run: uv run --isolated --no-project --with dist/*.whl python -c "import nonfig; print(nonfig.__version__)"
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish verified distributions
+    needs: verify-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/nonfig
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-distributions
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

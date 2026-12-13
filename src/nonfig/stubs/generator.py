@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 from nonfig.stubs.scanner import (
   ConfigurableInfo,
   HyperParam,
+  configurable_class_names,
   local_base_name,
+  plain_type_names,
   scan_module,
 )
 
@@ -81,7 +83,7 @@ def _generate_params_doc_section(
         is_leaf=param.is_leaf,
         configurable_names=configurable_names,
       )
-      lines.append(f"    {param.name} ({config_type})")
+      lines.append(f"    {param.name} ({_readable(config_type)})")
 
   return "\n".join(lines)
 
@@ -241,24 +243,40 @@ def _format_default(default_value: str | None) -> str:
   return " = ..."
 
 
-def _format_signature_params(first_param: str, params: list[str]) -> str:
-  """Format a method signature prefix plus optional generated parameters."""
+def _format_typed_signature(
+  first_param: str, params: list[tuple[str, str, str]]
+) -> str:
+  """Format parameters while retaining Python's positional/keyword markers."""
   if not params:
     return first_param
-  return f"{first_param}, {', '.join(params)}"
+
+  positional_only_indices = [
+    index for index, (_, _, kind) in enumerate(params) if kind == "positional_only"
+  ]
+  last_positional_only = max(positional_only_indices, default=-1)
+  has_var_positional = any(kind == "var_positional" for _, _, kind in params)
+  rendered: list[str] = []
+  marked_keyword_only = False
+  for index, (_name, annotation, kind) in enumerate(params):
+    if kind == "keyword_only" and not has_var_positional and not marked_keyword_only:
+      rendered.append("*")
+      marked_keyword_only = True
+    if kind == "var_positional":
+      value = f"*{annotation}"
+    elif kind == "var_keyword":
+      value = f"**{annotation}"
+    else:
+      value = annotation
+    rendered.append(value)
+    if index == last_positional_only:
+      rendered.append("/")
+  return f"{first_param}, {', '.join(rendered)}"
 
 
-def _mark_keyword_only(
-  params: list[tuple[str, str]], keyword_only: set[str]
-) -> list[str]:
-  result: list[str] = []
-  marked = False
-  for name, rendered in params:
-    if name in keyword_only and not marked:
-      result.append("*")
-      marked = True
-    result.append(rendered)
-  return result
+def _function_result_type(info: ConfigurableInfo) -> str:
+  if info.is_async:
+    return f"Coroutine[Any, Any, {info.return_type}]"
+  return info.return_type
 
 
 def _stub_stem(info: ConfigurableInfo) -> str:
@@ -365,6 +383,9 @@ def _should_transform_to_config(
     return False
   if type_str in aliases:
     return False
+  # Entries ending in "." are modules whose classes are known not configurable.
+  if any(alias.endswith(".") and type_str.startswith(alias) for alias in aliases):
+    return False
   if _is_primitive_or_container(type_str):
     return False
   if configurable_names and type_str in configurable_names:
@@ -379,16 +400,70 @@ def _is_likely_type_ref(s: str, configurable_names: set[str] | None = None) -> b
   return bool(configurable_names and s in configurable_names)
 
 
+def _nested_union(owner: ast.expr, made: ast.expr, *, stored: bool) -> ast.expr:
+  """``Cfg | T.ConfigDict | made`` for input, ``Cfg | made`` once stored.
+
+  For a class ``Cfg`` is ``MakeableModel[T]``: any Config that makes a ``T``,
+  which includes subclass Configs (``Adam.Config`` for an ``Optimizer`` field).
+  Functions have no subclasses, so theirs is ``fn.Config``.
+  """
+  config: ast.expr
+  if ast.dump(owner) == ast.dump(made):
+    config = ast.Subscript(
+      value=ast.Name(id=_MAKEABLE, ctx=ast.Load()), slice=made, ctx=ast.Load()
+    )
+  else:
+    config = ast.Attribute(value=owner, attr="Config", ctx=ast.Load())
+  members: list[ast.expr] = [config]
+  if not stored:
+    members.append(ast.Attribute(value=owner, attr="ConfigDict", ctx=ast.Load()))
+  members.append(made)
+  union = members[0]
+  for member in members[1:]:
+    union = ast.BinOp(left=union, op=ast.BitOr(), right=member)
+  return union
+
+
+_MAKEABLE = "_NCMakeableModel"
+
+
+class _ReadableConfigs(ast.NodeTransformer):
+  """Render ``_NCMakeableModel[T]`` as ``T.Config`` for docstrings."""
+
+  @override
+  def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+    node = cast("ast.Subscript", self.generic_visit(node))
+    if isinstance(node.value, ast.Name) and node.value.id == _MAKEABLE:
+      return ast.Attribute(value=node.slice, attr="Config", ctx=ast.Load())
+    return node
+
+
+def _readable(type_str: str) -> str:
+  try:
+    tree = ast.parse(type_str, mode="eval")
+  except SyntaxError:
+    return type_str
+  return ast.unparse(_ReadableConfigs().visit(tree))
+
+
 def _transform_ast_node(
-  node: ast.expr, aliases: set[str], configurable_names: set[str] | None = None
+  node: ast.expr,
+  aliases: set[str],
+  configurable_names: set[str] | None = None,
+  *,
+  stored: bool = False,
 ) -> ast.expr:
-  """Recursively transform an AST type node."""
+  """Recursively transform an AST type node.
+
+  ``stored`` describes the value a Config holds after validation (mappings
+  have become Configs); otherwise the type describes accepted input.
+  """
   # Handle A | B (Python 3.10+ unions)
   if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
     return ast.BinOp(
-      left=_transform_ast_node(node.left, aliases, configurable_names),
+      left=_transform_ast_node(node.left, aliases, configurable_names, stored=stored),
       op=ast.BitOr(),
-      right=_transform_ast_node(node.right, aliases, configurable_names),
+      right=_transform_ast_node(node.right, aliases, configurable_names, stored=stored),
     )
 
   # Handle containers: list[T], Union[T1, T2], etc.
@@ -396,11 +471,14 @@ def _transform_ast_node(
     # Transform the slice (the part inside [])
     if isinstance(node.slice, ast.Tuple):
       new_elts = [
-        _transform_ast_node(elt, aliases, configurable_names) for elt in node.slice.elts
+        _transform_ast_node(elt, aliases, configurable_names, stored=stored)
+        for elt in node.slice.elts
       ]
       new_slice: ast.expr = ast.Tuple(elts=new_elts, ctx=ast.Load())
     else:
-      new_slice = _transform_ast_node(node.slice, aliases, configurable_names)
+      new_slice = _transform_ast_node(
+        node.slice, aliases, configurable_names, stored=stored
+      )
 
     return ast.Subscript(
       value=node.value,
@@ -412,23 +490,34 @@ def _transform_ast_node(
   if isinstance(node, ast.Dict):
     return ast.Dict(
       keys=[
-        _transform_ast_node(k, aliases, configurable_names) if k else None
+        _transform_ast_node(k, aliases, configurable_names, stored=stored)
+        if k
+        else None
         for k in node.keys
       ],
-      values=[_transform_ast_node(v, aliases, configurable_names) for v in node.values],
+      values=[
+        _transform_ast_node(v, aliases, configurable_names, stored=stored)
+        for v in node.values
+      ],
     )
 
   # Handle List literals
   if isinstance(node, ast.List):
     return ast.List(
-      elts=[_transform_ast_node(e, aliases, configurable_names) for e in node.elts],
+      elts=[
+        _transform_ast_node(e, aliases, configurable_names, stored=stored)
+        for e in node.elts
+      ],
       ctx=node.ctx,
     )
 
   # Handle Tuple literals
   if isinstance(node, ast.Tuple):
     return ast.Tuple(
-      elts=[_transform_ast_node(e, aliases, configurable_names) for e in node.elts],
+      elts=[
+        _transform_ast_node(e, aliases, configurable_names, stored=stored)
+        for e in node.elts
+      ],
       ctx=node.ctx,
     )
 
@@ -436,23 +525,21 @@ def _transform_ast_node(
   if isinstance(node, (ast.Name, ast.Attribute)):
     type_str = ast.unparse(node)
 
-    # Strip .Type suffix before transforming to .Config
+    # Check for .Type suffix before transforming to .Config
     if type_str.endswith(".Type"):
-      type_str = type_str.removesuffix(".Type")
+      base_str = type_str.removesuffix(".Type")
       import contextlib
 
       with contextlib.suppress(Exception):
         # Re-parse to get the base name without .Type
         # This handles cases like 'foo.bar.Type' -> 'foo.bar'
-        new_node = ast.parse(type_str, mode="eval").body
+        new_node = ast.parse(base_str, mode="eval").body
         if isinstance(new_node, (ast.Name, ast.Attribute)):
-          node = new_node
+          type_attr = ast.Attribute(value=new_node, attr="Type", ctx=ast.Load())
+          return _nested_union(new_node, type_attr, stored=stored)
 
     if _should_transform_to_config(type_str, aliases, configurable_names):
-      # Transform to T.Config | T.ConfigDict
-      config_attr = ast.Attribute(value=node, attr="Config", ctx=ast.Load())
-      dict_attr = ast.Attribute(value=node, attr="ConfigDict", ctx=ast.Load())
-      return ast.BinOp(left=config_attr, op=ast.BitOr(), right=dict_attr)
+      return _nested_union(node, node, stored=stored)
 
   # Handle forward references (string literals) inside containers
   if (
@@ -462,7 +549,9 @@ def _transform_ast_node(
   ):
     try:
       sub_node = ast.parse(node.value, mode="eval").body
-      transformed_sub = _transform_ast_node(sub_node, aliases, configurable_names)
+      transformed_sub = _transform_ast_node(
+        sub_node, aliases, configurable_names, stored=stored
+      )
       # Wrap back in a Constant with the unparsed (transformed) string
       return ast.Constant(value=ast.unparse(transformed_sub))
     except SyntaxError:
@@ -476,6 +565,8 @@ def _transform_to_config_type(
   aliases: set[str] | None = None,
   is_leaf: bool = False,
   configurable_names: set[str] | None = None,
+  *,
+  stored: bool = False,
 ) -> str:
   """Transform a type to its .Config variant.
 
@@ -494,10 +585,6 @@ def _transform_to_config_type(
   if is_leaf:
     return type_str
 
-  # Handle .Type suffix (e.g. cap.Type -> cap)
-  if type_str.endswith(".Type"):
-    type_str = type_str.removesuffix(".Type")
-
   if aliases is None:
     aliases = set()
 
@@ -505,12 +592,16 @@ def _transform_to_config_type(
   try:
     # mode='eval' is for single expressions
     node = ast.parse(type_str, mode="eval").body
-    transformed = _transform_ast_node(node, aliases, configurable_names)
+    transformed = _transform_ast_node(node, aliases, configurable_names, stored=stored)
     return ast.unparse(transformed)
   except Exception:  # noqa: BLE001
     # Fallback to simple logic if parsing fails
+    config_dict = "" if stored else " | {0}.ConfigDict"
+    if type_str.endswith(".Type"):
+      base = type_str.removesuffix(".Type")
+      return f"{base}.Config{config_dict.format(base)} | {base}.Type"
     if _should_transform_to_config(type_str, aliases, configurable_names):
-      return f"{type_str}.Config | {type_str}.ConfigDict"
+      return f"{type_str}.Config{config_dict.format(type_str)} | {type_str}"
     return type_str
 
 
@@ -552,15 +643,20 @@ def _transform_ast_node_override(
   if isinstance(node, (ast.Name, ast.Attribute)):
     type_str = ast.unparse(node)
 
-    # Strip .Type suffix
+    # Check for .Type suffix
     if type_str.endswith(".Type"):
-      type_str = type_str.removesuffix(".Type")
+      base_str = type_str.removesuffix(".Type")
       import contextlib
 
       with contextlib.suppress(Exception):
-        new_node = ast.parse(type_str, mode="eval").body
+        new_node = ast.parse(base_str, mode="eval").body
         if isinstance(new_node, (ast.Name, ast.Attribute)):
-          node = new_node
+          config_attr = ast.Attribute(value=new_node, attr="Config", ctx=ast.Load())
+          dict_attr = ast.Attribute(value=new_node, attr="ConfigDict", ctx=ast.Load())
+          type_attr = ast.Attribute(value=new_node, attr="Type", ctx=ast.Load())
+          inner = ast.BinOp(left=new_node, op=ast.BitOr(), right=config_attr)
+          inner2 = ast.BinOp(left=inner, op=ast.BitOr(), right=dict_attr)
+          return ast.BinOp(left=inner2, op=ast.BitOr(), right=type_attr)
 
     if _should_transform_to_config(type_str, aliases, configurable_names):
       # Transform to type[T] | T.Config | T.ConfigDict
@@ -599,9 +695,29 @@ def _transform_to_override_type(
     transformed = _transform_ast_node_override(node, aliases, configurable_names)
     return ast.unparse(transformed)
   except Exception:  # noqa: BLE001
+    if type_str.endswith(".Type"):
+      base = type_str.removesuffix(".Type")
+      return f"{base} | {base}.Config | {base}.ConfigDict | {base}.Type"
     if _should_transform_to_config(type_str, aliases, configurable_names):
       return f"type[{type_str}] | {type_str}.Config | {type_str}.ConfigDict"
     return type_str
+
+
+_OVERRIDE_IGNORE = "  # pyright: ignore[reportIncompatibleVariableOverride]"
+
+
+def _overrides_parent(
+  info: ConfigurableInfo, configurable_names: set[str] | None
+) -> bool:
+  """Whether the class's nested Config types replace a configurable parent's.
+
+  A subclass's Config, ConfigDict and OverridesDict are not subtypes of its
+  parent's: they describe a different class with different fields. Fields
+  accept either, as ``MakeableModel[Base]`` is covariant, so only the
+  attribute override itself needs to be marked.
+  """
+  names = configurable_names or set()
+  return any(base.split("[", 1)[0] in names for base in info.bases)
 
 
 def _generate_config_dict(
@@ -618,6 +734,8 @@ def _generate_config_dict(
   lines: list[str] = []
   prefix = " " * indent
   noqa = "  # noqa: N801" if name.startswith("_") else ""
+  if info.is_class and _overrides_parent(info, configurable_names):
+    noqa = _OVERRIDE_IGNORE
   lines.append(f"{prefix}class {name}(TypedDict, total=False):{noqa}")
 
   # Generate docstring for ConfigDict
@@ -663,7 +781,8 @@ def _generate_overrides_dict(
     aliases = set()
 
   lines: list[str] = []
-  lines.append("    class OverridesDict(TypedDict, total=False):")
+  marker = _OVERRIDE_IGNORE if _overrides_parent(info, configurable_names) else ""
+  lines.append(f"    class OverridesDict(TypedDict, total=False):{marker}")
   lines.append(f'        """Specialization overrides for {info.name}[{{...}}]."""')
 
   if not info.params:
@@ -699,7 +818,12 @@ def _generate_config_class(
   else:
     make_return = f"Callable[[], {info.return_type}]"
 
-  lines.append(f"    class Config(_NCMakeableModel[{make_return}]):")
+  marker = (
+    _OVERRIDE_IGNORE
+    if info.is_class and _overrides_parent(info, configurable_names)
+    else ""
+  )
+  lines.append(f"    class Config(_NCMakeableModel[{make_return}]):{marker}")
 
   # Generate docstring for Config class: params + original docstring
   doc_section = _generate_params_doc_section(
@@ -721,13 +845,14 @@ def _generate_config_class(
     lines.append("        @override")
     lines.append(f"        def make(self) -> {make_return}: ...")
   else:
-    # Field declarations - transform non-primitive types to .Config
+    # Field declarations: what a validated Config holds.
     for param in info.params:
       config_type = _transform_to_config_type(
         param.type_annotation,
         aliases,
         is_leaf=param.is_leaf,
         configurable_names=configurable_names,
+        stored=True,
       )
       lines.append(f"        {param.name}: {config_type}")
 
@@ -779,7 +904,7 @@ def _generate_config_class(
   return "\n".join(lines)
 
 
-def _generate_class_stub(
+def _generate_class_stub(  # noqa: PLR0914
   info: ConfigurableInfo, aliases: set[str], configurable_names: set[str]
 ) -> str:
   """Generate stub for a @configurable decorated class."""
@@ -811,43 +936,46 @@ def _generate_class_stub(
   )
   lines.append(_generate_config_class(info, aliases, configurable_names))
 
-  # Instance attribute declarations (for dataclasses)
+  # Instance attributes and __init__ describe the target class itself, which
+  # receives made objects (an Optimizer, a bound function), not Configs.
   if info.params:
     for param in info.params:
-      config_type = _transform_to_config_type(
-        param.type_annotation,
-        aliases,
-        is_leaf=param.is_leaf,
-        configurable_names=configurable_names,
-      )
-      lines.append(f"    {param.name}: {config_type}")
+      lines.append(f"    {param.name}: {param.type_annotation}")
 
   # __init__ signature
   if info.params:
-    init_params: list[tuple[str, str]] = []
-    for param in info.params:
-      config_type = _transform_to_config_type(
-        param.type_annotation,
-        aliases,
-        is_leaf=param.is_leaf,
-        configurable_names=configurable_names,
-      )
-      default_str = _format_default(param.default_value)
-      init_params.append((param.name, f"{param.name}: {config_type}{default_str}"))
-    init_sig = ", ".join(_mark_keyword_only(init_params, info.keyword_only))
-    lines.append(f"    def __init__(self, {init_sig}) -> None: ...")
+    param_by_name = {param.name: param for param in info.params}
+    call_by_name = {name: (ann, default) for name, ann, default in info.call_params}
+    ordered_names = info.signature_order or [param.name for param in info.params]
+    init_params: list[tuple[str, str, str]] = []
+    for name in ordered_names:
+      if name in param_by_name:
+        param = param_by_name[name]
+        rendered = (
+          f"{name}: {param.type_annotation}{_format_default(param.default_value)}"
+        )
+        kind = info.parameter_kinds.get(name, param.kind)
+      elif name in call_by_name:
+        ann, default = call_by_name[name]
+        rendered = f"{name}: {ann}{_format_default(default)}"
+        kind = info.parameter_kinds.get(name, "positional_or_keyword")
+      else:
+        continue
+      if name in info.keyword_only:
+        kind = "keyword_only"
+      init_params.append((name, rendered, kind))
+    init_sig = _format_typed_signature("self", init_params)
+    lines.append(f"    def __init__({init_sig}) -> None: ...")
   else:
     lines.append("    def __init__(self) -> None: ...")
 
-  # Specialization via brackets: MyClass[{"param": Override}]
-  # - OverridesDict types the dict so wrong-type overrides are caught (when the dict
-  #   is assigned to a typed variable before passing).
-  # - type[Self] return eliminates Any propagation so the result is still a typed class.
+  # Presets via brackets: MyClass["param": value] or MyClass[{"param": value}].
+  # Type checkers do not check the subscript, so the argument is Any (a typed
+  # one would make every configurable subclass an incompatible override); the
+  # type[Self] return keeps the preset typed as the class itself.
   if not info.type_params:
     lines.append("    @classmethod")
-    lines.append(
-      "    def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ..."
-    )
+    lines.append("    def __class_getitem__(cls, overrides: Any) -> type[Self]: ...")
 
   return "\n".join(lines)
 
@@ -859,34 +987,59 @@ def _generate_function_stub(
   lines: list[str] = []
   stem = _stub_stem(info)
 
-  # Generate the BoundFunction Protocol
-  lines.append(f"class _{stem}_Bound(Protocol):  # noqa: N801")
+  # ``fn.Type``: in annotations, the made (bound) function. As a value it is also
+  # a preset handle like ``fn`` itself: ``fn.Type["k": v].Config()``,
+  # ``fn.Type["k": v](x)`` and chained presets resolve through these members.
+  lines.append(f"class _{stem}_Bound:  # noqa: N801")
   lines.append('    """Bound function with hyperparameters as attributes."""')
+  # These name classes defined later (Config's base needs Bound, so no order
+  # avoids it). Type checkers resolve forward references anywhere in a stub;
+  # ruff only in annotations, hence the noqa.
+  lines.append(f"    Type = _{stem}_Bound  # noqa: F821")
+  lines.append(f"    Config = _{stem}_Config  # noqa: F821")
+  lines.append(f"    ConfigDict = _{stem}_ConfigDict  # noqa: F821")
+  if info.owner is None:
+    new_sig = _format_typed_signature("cls", _function_call_params(info))
+    lines.append(f"    def __new__({new_sig}) -> {_function_result_type(info)}: ...")
   lines.append("    @property")
   lines.append("    def keywords(self) -> Mapping[str, Any]: ...")
 
   for param in info.params:
-    config_type = _transform_to_config_type(
-      param.type_annotation,
-      aliases,
-      is_leaf=param.is_leaf,
-      configurable_names=configurable_names,
-    )
+    # A bound function holds made values (an Optimizer, not its Config).
     lines.append("    @property")
-    lines.append(f"    def {param.name}(self) -> {config_type}: ...")
+    lines.append(f"    def {param.name}(self) -> {param.type_annotation}: ...")
 
-  call_params: list[tuple[str, str]] = []
+  call_params: list[tuple[str, str, str]] = []
   if info.receiver_type:
-    call_params.append(("instance", f"instance: {info.receiver_type}"))
+    call_params.append((
+      "instance",
+      f"instance: {info.receiver_type}",
+      "positional_or_keyword",
+    ))
   for name, type_ann, default in info.call_params:
     if default:
-      call_params.append((name, f"{name}: {type_ann} = ..."))
+      call_params.append((
+        name,
+        f"{name}: {type_ann} = ...",
+        info.parameter_kinds.get(name, "positional_or_keyword"),
+      ))
     else:
-      call_params.append((name, f"{name}: {type_ann}"))
-  call_sig = _format_signature_params(
-    "self", _mark_keyword_only(call_params, info.keyword_only)
-  )
-  lines.append(f"    def __call__({call_sig}) -> {info.return_type}: ...")
+      call_params.append((
+        name,
+        f"{name}: {type_ann}",
+        info.parameter_kinds.get(name, "positional_or_keyword"),
+      ))
+  if info.signature_order:
+    call_by_name = {name: item for item in call_params for name in (item[0],)}
+    ordered_call_params = ([call_by_name["instance"]] if info.receiver_type else []) + [
+      call_by_name[name] for name in info.signature_order if name in call_by_name
+    ]
+  else:
+    ordered_call_params = call_params
+  call_sig = _format_typed_signature("self", ordered_call_params)
+  lines.append(f"    def __call__({call_sig}) -> {_function_result_type(info)}: ...")
+  lines.append("    @classmethod")
+  lines.append("    def __class_getitem__(cls, item: Any) -> type[Self]: ...")
 
   lines.append("")
 
@@ -921,12 +1074,13 @@ def _generate_function_stub(
     lines.append("    pass")
   else:
     for param in info.params:
-      # Config fields
+      # Config fields: what a validated Config holds.
       config_type = _transform_to_config_type(
         param.type_annotation,
         aliases,
         is_leaf=param.is_leaf,
         configurable_names=configurable_names,
+        stored=True,
       )
       lines.append(f"    {param.name}: {config_type}")
 
@@ -964,6 +1118,8 @@ def _generate_function_stub(
   lines.append(f"    Type = _{stem}_Bound")
   lines.append(f"    Config = _{stem}_Config")
   lines.append(f"    ConfigDict = {config_dict_name}")
+  lines.append("    @classmethod")
+  lines.append("    def __class_getitem__(cls, item: Any) -> Any: ...")
 
   # Expose default hyperparameters as CLASS attributes
   for param in info.params:
@@ -973,34 +1129,44 @@ def _generate_function_stub(
         aliases,
         is_leaf=param.is_leaf,
         configurable_names=configurable_names,
+        stored=True,
       )
       lines.append(f"    {param.name}: ClassVar[{config_type}]")
 
   # __new__ to handle call behavior
-  all_params: list[tuple[str, str]] = []
-  for name, type_ann, default in info.call_params:
-    if default:
-      all_params.append((name, f"{name}: {type_ann} = ..."))
-    else:
-      all_params.append((name, f"{name}: {type_ann}"))
-  for param in info.params:
-    config_type = _transform_to_config_type(
-      param.type_annotation,
-      aliases,
-      is_leaf=param.is_leaf,
-      configurable_names=configurable_names,
-    )
-    default_str = _format_default(param.default_value)
-    all_params.append((param.name, f"{param.name}: {config_type}{default_str}"))
-
-  new_sig = _format_signature_params(
-    "cls", _mark_keyword_only(all_params, info.keyword_only)
-  )
-  lines.append(f"    def __new__({new_sig}) -> {info.return_type}: ...")
+  new_sig = _format_typed_signature("cls", _function_call_params(info))
+  lines.append(f"    def __new__({new_sig}) -> {_function_result_type(info)}: ...")
 
   if info.owner is not None:
     lines = lines[:wrapper_start]
   return "\n".join(lines)
+
+
+def _function_call_params(info: ConfigurableInfo) -> list[tuple[str, str, str]]:
+  """Parameters of a direct call to a configurable function, in source order."""
+  call_by_name = {
+    name: (type_ann, default) for name, type_ann, default in info.call_params
+  }
+  hyper_by_name = {param.name: param for param in info.params}
+  all_names = info.signature_order or [*call_by_name, *hyper_by_name]
+  all_params: list[tuple[str, str, str]] = []
+  for name in all_names:
+    if name in call_by_name:
+      type_ann, default = call_by_name[name]
+      rendered = f"{name}: {type_ann}{_format_default(default)}"
+      kind = info.parameter_kinds.get(name, "positional_or_keyword")
+    elif name in hyper_by_name:
+      param = hyper_by_name[name]
+      rendered = (
+        f"{name}: {param.type_annotation}{_format_default(param.default_value)}"
+      )
+      kind = info.parameter_kinds.get(name, param.kind)
+    else:
+      continue
+    if name in info.keyword_only:
+      kind = "keyword_only"
+    all_params.append((name, rendered, kind))
+  return all_params
 
 
 def _generate_method_wrapper(
@@ -1013,6 +1179,8 @@ def _generate_method_wrapper(
     f"    Type = _{stem}_Bound",
     f"    Config = _{stem}_Config",
     f"    ConfigDict = _{stem}_ConfigDict",
+    "    @classmethod",
+    "    def __class_getitem__(cls, item: Any) -> Any: ...",
   ]
   for param in info.params:
     if param.default_value is not None:
@@ -1021,27 +1189,35 @@ def _generate_method_wrapper(
         aliases,
         is_leaf=param.is_leaf,
         configurable_names=configurable_names,
+        stored=True,
       )
       lines.append(f"    {param.name}: ClassVar[{config_type}]")
 
-  all_params: list[tuple[str, str]] = []
+  all_params: list[tuple[str, str, str]] = []
   for name, type_ann, default in info.call_params:
     rendered = f"{name}: {type_ann}" + (" = ..." if default else "")
-    all_params.append((name, rendered))
+    all_params.append((
+      name,
+      rendered,
+      info.parameter_kinds.get(name, "positional_or_keyword"),
+    ))
   for param in info.params:
-    config_type = _transform_to_config_type(
-      param.type_annotation,
-      aliases,
-      is_leaf=param.is_leaf,
-      configurable_names=configurable_names,
+    rendered = (
+      f"{param.name}: {param.type_annotation}{_format_default(param.default_value)}"
     )
-    rendered = f"{param.name}: {config_type}{_format_default(param.default_value)}"
-    all_params.append((param.name, rendered))
+    all_params.append((
+      param.name,
+      rendered,
+      info.parameter_kinds.get(param.name, param.kind),
+    ))
 
-  signature = _format_signature_params(
-    "cls", _mark_keyword_only(all_params, info.keyword_only)
-  )
-  lines.append(f"    def __new__({signature}) -> {info.return_type}: ...")
+  if info.signature_order:
+    all_by_name = {name: item for item in all_params for name in (item[0],)}
+    all_params = [
+      all_by_name[name] for name in info.signature_order if name in all_by_name
+    ]
+  signature = _format_typed_signature("cls", all_params)
+  lines.append(f"    def __new__({signature}) -> {_function_result_type(info)}: ...")
   return "\n".join(lines)
 
 
@@ -1386,7 +1562,11 @@ def _build_import_section(
 
   abc_names = [
     name
-    for name, used in (("Callable", has_callable), ("Mapping", "Mapping" in used_names))
+    for name, used in (
+      ("Callable", has_callable),
+      ("Mapping", "Mapping" in used_names),
+      ("Coroutine", "Coroutine" in used_names),
+    )
     if used
   ]
   if abc_names:
@@ -1470,12 +1650,18 @@ def generate_stub_content(  # noqa: PLR0914
   source = source_path.read_text(encoding="utf-8")
   tree = ast.parse(source)
 
-  configurable_names = {info.name for info in infos if info.owner is None}
+  decorated_names = {info.name for info in infos if info.owner is None}
+  # Also count implicitly configured subclasses and configurable classes
+  # imported from sibling modules: they matter as bases and field types.
+  configurable_names = decorated_names | configurable_class_names(source_path, tree)
   wrapped_names = {info.name for info in infos if info.is_wrapped}
-  transform_aliases = aliases | wrapped_names
+  # Known non-configurable names keep their type; unknown PascalCase names
+  # (e.g. from installed packages) are still assumed to be configurable.
+  plain_names = plain_type_names(source_path, tree) - configurable_names
+  transform_aliases = aliases | wrapped_names | plain_names
 
   public_classes, public_funcs, public_constants = _extract_public_items(
-    tree, configurable_names, infos, aliases
+    tree, decorated_names, infos, aliases
   )
 
   if not infos and not public_classes and not public_funcs and not public_constants:
@@ -1487,7 +1673,7 @@ def generate_stub_content(  # noqa: PLR0914
 
   dependent_classes: list[str] = []
   independent_classes: list[str] = []
-  available_bases = set(configurable_names)
+  available_bases = set(decorated_names)
   for class_stub in public_classes:
     parsed = ast.parse(class_stub).body[0]
     depends_on_configurable = isinstance(parsed, ast.ClassDef) and any(
@@ -1509,6 +1695,10 @@ def generate_stub_content(  # noqa: PLR0914
   used_names.update({"MakeableModel"})
 
   import_lines = _build_import_section(tree, all_stubs, used_names)
+  # Types used by fields inherited from classes in other modules.
+  extra_imports = sorted({line for info in infos for line in info.extra_imports})
+  if extra_imports:
+    import_lines.extend(["", *extra_imports])
 
   return _assemble_stub_content(
     import_lines, public_constants, public_funcs, public_classes, configurable_stubs

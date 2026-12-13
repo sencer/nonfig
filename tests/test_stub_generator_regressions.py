@@ -101,14 +101,21 @@ def test_stub_generator_consistent_config_types():
     infos, aliases = scan_module(tmp_path)
     content = generate_stub_content(infos, tmp_path, aliases)
 
-    # 1. Check Root class attribute
-    assert "leaf: Leaf.Config | Leaf.ConfigDict" in content
+    # 1. Config constructors accept any Config that makes a Leaf (subclass
+    #    Configs included), a mapping, or a made instance
+    assert "leaf: _NCMakeableModel[Leaf] | Leaf.ConfigDict | Leaf = DEFAULT" in content
 
-    # 2. Check outer function property (in _outer_Bound)
-    assert "def leaf(self) -> Leaf.Config | Leaf.ConfigDict:" in content
+    # 2. A validated Config holds a Config or an instance (never a mapping)
+    assert "leaf: _NCMakeableModel[Leaf] | Leaf\n" in content
 
-    # 3. Check outer function __new__ parameter
-    assert "leaf: Leaf.Config | Leaf.ConfigDict = DEFAULT" in content
+    # 3. Docstrings keep the readable spelling
+    assert "leaf (Leaf.Config | Leaf.ConfigDict | Leaf)" in content
+
+    # 4. Bound functions hold made values
+    assert "def leaf(self) -> Leaf:" in content
+
+    # 4. Calling the function directly takes a made value
+    assert "def __new__(cls, leaf: Leaf = DEFAULT)" in content
 
   finally:
     if tmp_path.exists():

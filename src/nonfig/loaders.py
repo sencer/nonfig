@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-__all__ = ["load_json", "load_toml", "load_yaml"]
+__all__ = ["load_config", "load_json", "load_toml", "load_yaml"]
 
 
 def _ensure_dict(result: Any, path: str | Path, format_name: str) -> dict[str, Any]:
@@ -72,3 +72,30 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
 
   with Path(path).open(encoding="utf-8") as f:
     return _ensure_dict(yaml.safe_load(f), path, "YAML")
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+  """Load a config file, dispatching by file extension.
+
+  Supports ``.json``, ``.toml``, ``.yaml``, and ``.yml`` files.
+
+  Args:
+    path: Path to the configuration file.
+
+  Returns:
+    Parsed configuration dictionary.
+
+  Raises:
+    ValueError: If the file extension is not supported.
+  """
+  suffix = Path(path).suffix.lower()
+  if suffix == ".json":
+    return load_json(path)
+  if suffix == ".toml":
+    return load_toml(path)
+  if suffix in {".yaml", ".yml"}:
+    return load_yaml(path)
+  raise ValueError(
+    f"Unsupported config file extension {suffix!r} for {path!s}. "
+    + "Expected one of: .json, .toml, .yaml, .yml"
+  )

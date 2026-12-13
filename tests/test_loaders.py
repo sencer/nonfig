@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 
-from nonfig import load_json, load_toml
+from nonfig import load_config, load_json, load_toml
 
 
 class TestLoadJson:
@@ -193,3 +193,26 @@ training:
         path.unlink()
     except ImportError:
       pytest.skip("PyYAML not installed")
+
+
+class TestLoadConfig:
+  """Tests for unified load_config dispatcher."""
+
+  def test_load_config_dispatches_by_extension(self, tmp_path: Path) -> None:
+    json_path = tmp_path / "cfg.json"
+    json_path.write_text(json.dumps({"a": 1}), encoding="utf-8")
+    assert load_config(json_path) == {"a": 1}
+
+    toml_path = tmp_path / "cfg.toml"
+    toml_path.write_text("a = 2\n", encoding="utf-8")
+    assert load_config(toml_path) == {"a": 2}
+
+    yaml_path = tmp_path / "cfg.yml"
+    yaml_path.write_text("a: 3\n", encoding="utf-8")
+    assert load_config(yaml_path) == {"a": 3}
+
+  def test_load_config_rejects_unknown_extension(self, tmp_path: Path) -> None:
+    path = tmp_path / "cfg.ini"
+    path.write_text("[section]\na=1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported config file extension"):
+      load_config(path)

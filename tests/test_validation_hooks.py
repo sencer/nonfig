@@ -3,7 +3,8 @@
 from pydantic import ValidationError
 import pytest
 
-from nonfig import ConfigValidationError, configurable
+from nonfig import configurable
+from nonfig.models import ConfigValidationError
 
 
 class TestConfigValidateHook:
@@ -180,3 +181,9 @@ class TestGenericClasses:
     type_params = getattr(Plain.Config, "__type_params__", None)
     # Either None (not set) or empty tuple (from MakeableModel base)
     assert type_params is None or type_params == ()
+
+
+def test_config_validation_error_is_exported_from_package() -> None:
+  import nonfig
+
+  assert nonfig.ConfigValidationError is ConfigValidationError

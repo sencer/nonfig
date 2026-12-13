@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nonfig"
-version = "0.1.2"
+version = "0.2.0"
 description = "Automatic Pydantic config generation from function signatures with hyperparameters"
 authors = [{ name = "Sencer S.", email = "nospam@gmail.com" }]
 license = { text = "MIT" }
@@ -324,6 +324,7 @@ addopts = [
 ]
 filterwarnings = [
     "error",  # Treat all warnings as errors by default
+    "ignore:.*Overrides.*deprecated.*:DeprecationWarning",
     "ignore:.*jax.*:DeprecationWarning",
     "ignore:.*flax.*:DeprecationWarning",
     "ignore:.*pydantic.*:DeprecationWarning",

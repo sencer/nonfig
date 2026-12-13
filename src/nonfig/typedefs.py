@@ -9,7 +9,6 @@ if TYPE_CHECKING:
 
 __all__ = [
   "DEFAULT",
-  "Configurable",
   "ConfigurableFunc",
   "Hyper",
   "Leaf",
@@ -52,11 +51,15 @@ else:
 
   class Overrides:
     """
-    Utility for overriding nested configurations in type hints.
+    Utility for overriding nested configurations in type hints (Deprecated).
+
+    .. deprecated:: 0.2.0
+       Use direct slice override syntax instead: ``fn.Type['key': val]`` or
+       ``Class['key': val]``.
 
     Usage:
       ```python
-      long: Overrides[MA.Type, "window": 100] = DEFAULT
+      long: MA.Type["window": 100] = DEFAULT
       ```
     """
 
@@ -64,6 +67,16 @@ else:
 
     def __class_getitem__(cls, args: Any) -> Any:
       from typing import Annotated
+      import warnings
+
+      warnings.warn(
+        (
+          "Overrides[T, ...] is deprecated and will be removed in a future version. "
+          + "Use shorthand syntax directly instead (e.g. fn.Type['key': val] or Class['key': val])."
+        ),
+        DeprecationWarning,
+        stacklevel=2,
+      )
 
       if not isinstance(args, tuple):
         return args
@@ -106,9 +119,12 @@ else:
 
 
 if TYPE_CHECKING:
-  from collections.abc import Callable
-
   from nonfig.models import BoundFunction, MakeableModel
+
+  class ConfigurableFunctionType(Protocol):
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+    @classmethod
+    def __class_getitem__(cls, item: Any) -> Any: ...
 
   class ConfigurableFunc[**P, R]:
     """
@@ -121,75 +137,19 @@ if TYPE_CHECKING:
     """
 
     # The .Type attribute for typing arguments: def app(m: mul.Type): ...
+    class Type(ConfigurableFunctionType):
+      pass
 
-    type Type = Callable[..., R]
-
-    # The .Config attribute for configuration
-    # Typed as a classmethod to simulate the constructor Config(...)
+    # ``fn.Config(...)`` takes the hyperparameters only, a subset of P that
+    # cannot be spelled as a type, so its arguments are left unchecked here;
+    # generated stubs type them exactly.
     @classmethod
-    def Config(
-      cls, *args: P.args, **kwargs: P.kwargs
-    ) -> MakeableModel[BoundFunction[P, R]]: ...
+    def Config(cls, **kwargs: Any) -> MakeableModel[BoundFunction[P, R]]: ...
 
     # __new__ allows the "class" to be called like a function returning R
     # This matches the runtime behavior where fn(args) -> R
     def __new__(cls, *args: P.args, **kwargs: P.kwargs) -> R: ...
 
-  # TODO(python-3.13): Restore default type param [..., R_co = T_co] once 3.12 is dropped.
-  # PEP 696 (Type defaults) is only available in Python 3.13+.
-  class Configurable[T_co, **P, R_co](Protocol):
-    """
-    Protocol for classes and functions decorated with @configurable.
-
-    Uses ParamSpec to capture the original signature, so Config accepts
-    the same parameters. This provides good typing without stub generation.
-
-    IMPORTANT - Dataclass Limitation:
-        When stacking decorators like `@configurable @dataclass`, type checkers
-        evaluate `@configurable` BEFORE `@dataclass` synthesizes `__init__`.
-        This means ParamSpec captures an empty signature for dataclasses.
-
-        For full IDE autocomplete with dataclasses, use one of:
-        1. Runtime application: `Model = configurable(dataclass(_Model))`
-        2. Generated stubs: `nonfig-stubgen src/`
-        3. Regular classes with explicit `__init__`
-
-    For regular classes, this works perfectly - all __init__ params are typed.
-    For functions, Config accepts ALL params (not just Hyper) as a trade-off.
-
-    Example (regular class - works):
-      ```python
-      @configurable
-      class Model:
-        def __init__(self, x: int, y: str = "default") -> None: ...
-
-      config = Model.Config(x=1, y="hi")  # Correctly typed params!
-      instance = config.make()  # Returns Model
-      ```
-
-    Example (dataclass workaround):
-      ```python
-      @dataclass
-      class _Model:
-        x: int
-        y: str = "default"
-
-      Model = configurable(_Model)
-      config = Model.Config(x=1)  # Correctly typed params!
-      ```
-    """
-
-    Config: Callable[P, MakeableModel[R_co]]
-    Type: type[Any]
-
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T_co: ...
-
-    @classmethod
-    def __class_getitem__(
-      cls, overrides: Any
-    ) -> Any: ...  # allows Foo[{...}] specialization syntax
-
 else:
   # Runtime placeholder - only used for type checking
-  Configurable = None
   ConfigurableFunc = None

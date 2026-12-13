@@ -6,7 +6,7 @@ Do not edit manually - regenerate with: nonfig-stubgen <path>
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, ClassVar, Protocol, TypedDict, override
+from typing import Any, ClassVar, Self, TypedDict, override
 
 from nonfig import MakeableModel as _NCMakeableModel
 
@@ -15,13 +15,20 @@ THRESHOLD: ...
 MODE: ...
 UNUSED_CONSTANT: ...
 
-class _process_Bound(Protocol):  # noqa: N801
+class _process_Bound:  # noqa: N801
   """Bound function with hyperparameters as attributes."""
+
+  Type = _process_Bound  # noqa: F821
+  Config = _process_Config  # noqa: F821
+  ConfigDict = _process_ConfigDict  # noqa: F821
+  def __new__(cls, data: list[float], window: int = ...) -> list[float]: ...
   @property
   def keywords(self) -> Mapping[str, Any]: ...
   @property
   def window(self) -> int: ...
   def __call__(self, data: list[float]) -> list[float]: ...
+  @classmethod
+  def __class_getitem__(cls, item: Any) -> type[Self]: ...
 
 class _process_ConfigDict(TypedDict, total=False):  # noqa: N801
   """Configuration dictionary for process.
@@ -56,5 +63,7 @@ class process:  # noqa: N801
   Type = _process_Bound
   Config = _process_Config
   ConfigDict = _process_ConfigDict
+  @classmethod
+  def __class_getitem__(cls, item: Any) -> Any: ...
   window: ClassVar[int]
   def __new__(cls, data: list[float], window: int = ...) -> list[float]: ...

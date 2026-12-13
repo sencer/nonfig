@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import pandas as pd
 import pytest
@@ -859,3 +859,57 @@ def test_class_as_default_value() -> None:
   config2 = Context.Config(strategy_cls=Strategy)
   model2 = config2.make()
   assert model2.strategy_cls is Strategy
+
+
+@configurable
+@dataclass
+class _Part:
+  size: Hyper[int] = 1
+
+
+def test_direct_call_resolves_default_for_every_parameter_kind() -> None:
+  @configurable
+  def build(
+    first: int,
+    /,
+    part: _Part = DEFAULT,
+    middle: str = "m",
+    *rest: int,
+    late: _Part = DEFAULT,
+    flag: bool = False,
+    **extra: int,
+  ) -> tuple[Any, ...]:
+    return first, part, middle, rest, late, flag, extra
+
+  first, part, middle, rest, late, flag, extra = build(1, DEFAULT, "x", 7, 8, z=3)
+
+  assert (first, middle, rest, flag, extra) == (1, "x", (7, 8), False, {"z": 3})
+  assert isinstance(part, _Part) and isinstance(late, _Part)
+  assert len(build(1)) == 7
+
+
+def test_direct_construction_resolves_default_and_keeps_signature() -> None:
+  import inspect
+
+  @configurable
+  class Holder:
+    def __init__(self, part: _Part = DEFAULT, *, count: int = 2) -> None:
+      self.part, self.count = part, count
+
+  assert isinstance(Holder().part, _Part)
+  assert Holder(count=5).count == 5
+  assert Holder().part is not Holder().part
+  given = _Part(size=9)
+  assert Holder(given).part is given
+  assert list(inspect.signature(Holder).parameters) == ["part", "count"]
+
+
+def test_default_wrapper_tolerates_parameter_names_like_its_internals() -> None:
+  @configurable
+  def odd(_nonfig_func: int = 0, part: _Part = DEFAULT) -> tuple[int, _Part]:
+    return _nonfig_func, part
+
+  value, part = odd(4)
+
+  assert value == 4
+  assert isinstance(part, _Part)

@@ -10,11 +10,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+import difflib
 from enum import Enum
-import importlib.util
 import json
 import math
 from pathlib import Path
+import runpy
 import sys
 from types import ModuleType
 from typing import Any, cast, get_origin
@@ -29,6 +30,7 @@ from annotated_types import (
   MinLen as _MinLen,
   MultipleOf as _MultipleOf,
 )
+from pydantic import ValidationError
 from pydantic_core import PydanticUndefined
 
 from nonfig.constraints import (
@@ -43,7 +45,13 @@ from nonfig.constraints import (
   PatternConstraint,
 )
 from nonfig.generation import wrap_external
-from nonfig.models import HyperMarker, MakeableModel, recursive_make
+from nonfig.loaders import load_toml, load_yaml
+from nonfig.models import (
+  HyperMarker,
+  MakeableModel,
+  is_leaf_metadata,
+  recursive_make,
+)
 from nonfig.search import (
   LogScale,
   LogScaleSpec,
@@ -54,15 +62,23 @@ from nonfig.search import (
 )
 
 __all__ = [
+  "ScriptConfigError",
+  "ScriptLoadError",
+  "ScriptNotFoundError",
   "ScriptSpec",
   "SearchableValue",
   "describe_config",
   "dump_payload",
   "execute",
+  "format_validation_error",
   "load",
+  "main",
   "parse_key_value_overrides",
+  "prepare",
   "run",
+  "run_argv",
   "search_space_payload",
+  "usage",
 ]
 
 SCRIPT_CONFIG_VERSION = 1
@@ -73,9 +89,46 @@ _MAX_COMPACT_POWER_BITS = 1_000_000
 _MAX_COMPACT_POWER_VALUE_BITS = 10_000
 
 _LOADING_SCRIPT: ContextVar[bool] = ContextVar("_LOADING_SCRIPT", default=False)
-_REGISTERED_SCRIPT: ContextVar[ScriptSpec | None] = ContextVar(
-  "_REGISTERED_SCRIPT", default=None
-)
+
+_USAGE = """\
+usage: {prog} [help | dump [--compact] | run] [--config FILE] [--search-config FILE]
+       {prog:{width}} [key=value ...]
+
+Run {name} with its configuration. Nested fields use dots: opt.lr=0.001.
+
+commands:
+  help             show this message and the configuration fields
+  dump             print the configuration and search spaces as JSON
+  run              run (the default when no command is given)
+
+options:
+  --config FILE         load configuration values (and search overrides) from JSON, TOML, or YAML
+  --search-config FILE  load search-space overrides from JSON, TOML, or YAML
+"""
+
+
+class ScriptConfigError(ValueError):
+  """A script was given an invalid command line or configuration."""
+
+
+class ScriptLoadError(RuntimeError):
+  """A script file ran but did not register itself with :func:`run`."""
+
+
+class ScriptNotFoundError(FileNotFoundError):
+  """The script file passed to :func:`load` does not exist."""
+
+
+class _ScriptRegistered(BaseException):
+  """Stops a script that ``load()`` is executing once it calls ``run()``.
+
+  A ``BaseException`` so that ``except Exception`` in user code cannot
+  swallow it.
+  """
+
+  def __init__(self, spec: ScriptSpec) -> None:
+    super().__init__()
+    self.spec = spec
 
 
 @dataclass(frozen=True)
@@ -113,8 +166,28 @@ class ScriptSpec:
 
   def config(self, overrides: Mapping[str, Any] | None = None) -> MakeableModel[Any]:
     """Build this script's top-level Config."""
-    config = self.config_cls(**dict(self.defaults))
-    return cast("MakeableModel[Any]", _merge_config_value(config, overrides or {}))
+    # Apply overrides before constructing the model. Constructing defaults first
+    # rejects configs with required fields even when those fields are supplied by
+    # the CLI or a config file.
+    values: dict[str, Any] = {}
+    for name, field_info in self.config_cls.model_fields.items():
+      if name.startswith("_"):
+        continue
+      default = field_info.get_default(call_default_factory=True)
+      if default is not PydanticUndefined:
+        values[name] = default
+
+    for key, value in self.defaults.items():
+      _check_field(self.config_cls, key)
+      values[key] = value
+
+    for key, value in (overrides or {}).items():
+      _check_field(self.config_cls, key)
+      if key in values:
+        values[key] = _merge_config_value(values[key], value, path=key)
+      else:
+        values[key] = value
+    return self.config_cls(**values)
 
 
 def run(
@@ -130,6 +203,10 @@ def run(
   part of the script config. Fields listed in ``searchables`` are kept as Config
   templates at execution time; all other fields are recursively materialized
   once before the target is called.
+
+  When the target's module is ``__main__`` (``python train.py ...``), the
+  command line is handled immediately (see :func:`run_argv`). Otherwise the
+  registered :class:`ScriptSpec` is returned.
   """
   spec = ScriptSpec(
     target=target,
@@ -138,58 +215,82 @@ def run(
     defaults=dict(defaults) if defaults else {},
     sep=sep,
   )
-  _REGISTERED_SCRIPT.set(spec)
   if _LOADING_SCRIPT.get():
-    return spec
+    raise _ScriptRegistered(spec)
   if _target_module_is_main(target):
-    return run_argv(spec, sys.argv[1:])
+    return main(spec, sys.argv[1:])
   return spec
 
 
+def main(spec: ScriptSpec, argv: Sequence[str]) -> Any:
+  """Handle a script command line like a CLI: usage errors exit with status 2.
+
+  Errors raised while parsing arguments, reading config files or validating
+  the configuration are printed without a traceback. Errors raised by the
+  script's own code propagate unchanged.
+  """
+  try:
+    return run_argv(spec, argv)
+  except ScriptConfigError as error:
+    sys.stderr.write(f"error: {error}\n")
+    raise SystemExit(2) from None
+
+
+def usage(spec: ScriptSpec, prog: str | None = None) -> str:
+  """Return the command-line help for a script, including its config fields."""
+  prog = prog or Path(sys.argv[0]).name or "script"
+  name = getattr(spec.target, "__name__", "the script")
+  text = _USAGE.format(prog=prog, width=len(prog), name=name)
+  return f"{text}\n{describe_config(spec)}"
+
+
 def run_argv(spec: ScriptSpec, argv: Sequence[str]) -> Any:
-  """Run a registered script from argv-like arguments."""
-  if not argv:
-    return execute(spec)
-  command, *rest = argv
+  """Run a registered script from argv-like arguments.
+
+  ``argv`` is ``[command] [--config FILE] [--search-config FILE] [key=value ...]``
+  where ``command`` is ``run`` (default), ``dump [--compact]`` or ``help``.
+  Invalid arguments or configuration raise :class:`ScriptConfigError`.
+  """
+  command, rest = (argv[0], list(argv[1:])) if argv else ("run", list[str]())
+  if command in {"help", "help-config", "--help", "-h"}:
+    sys.stdout.write(usage(spec))
+    return None
   if command == "dump":
-    use_compact = "--compact" in rest
-    sys.stdout.write(
-      f"{json.dumps(dump_payload(spec, compact=use_compact), indent=2, sort_keys=True)}\n"
-    )
+    unknown = [arg for arg in rest if arg != "--compact"]
+    if unknown:
+      raise ScriptConfigError(f"dump accepts only --compact, got {unknown[0]!r}")
+    payload = _user_errors(lambda: dump_payload(spec, compact="--compact" in rest))
+    sys.stdout.write(f"{json.dumps(payload, indent=2, sort_keys=True)}\n")
     return None
-  if command in {"help", "help-config"}:
-    sys.stdout.write(describe_config(spec))
+  args = rest if command == "run" else argv
+  if any(arg in {"--help", "-h"} for arg in args):
+    sys.stdout.write(usage(spec))
     return None
-  if command == "run":
-    return execute(spec, **_parse_run_args(rest))
-  return execute(spec, config_overrides=parse_key_value_overrides(argv))
+  config, search_overrides = _user_errors(
+    lambda: _resolve_config(spec, **_parse_run_args(args))
+  )
+  # Building the configured objects runs the user's constructors: their
+  # errors are the script's own and propagate with a traceback.
+  return spec.target(**_execution_kwargs(spec, config, search_overrides))
 
 
 def load(path: str | Path) -> ScriptSpec:
-  """Load a Python script file and return its registered nonfig script spec."""
+  """Load a script file and return the spec it registers with :func:`run`.
+
+  The file runs as ``__main__`` (so ``if __name__ == "__main__":`` guards
+  are entered) and stops as soon as it calls ``script.run(...)``.
+  """
   script_path = Path(path)
-  module_name = f"_nonfig_script_{script_path.stem}_{abs(hash(script_path.resolve()))}"
-  spec = importlib.util.spec_from_file_location(module_name, script_path)
-  if spec is None or spec.loader is None:
-    raise RuntimeError(f"Cannot load script from {script_path}")
-  module = importlib.util.module_from_spec(spec)
+  if not script_path.is_file():
+    raise ScriptNotFoundError(f"Script not found: {script_path}")
   loading_token = _LOADING_SCRIPT.set(True)
-  previous_script = _REGISTERED_SCRIPT.set(None)
-  previous_module = sys.modules.get(module_name, _OMIT)
   try:
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    registered = _REGISTERED_SCRIPT.get()
+    runpy.run_path(str(script_path), run_name="__main__")
+  except _ScriptRegistered as registered:
+    return registered.spec
   finally:
-    if previous_module is _OMIT:
-      sys.modules.pop(module_name, None)
-    else:
-      sys.modules[module_name] = cast("ModuleType", previous_module)
-    _REGISTERED_SCRIPT.reset(previous_script)
     _LOADING_SCRIPT.reset(loading_token)
-  if registered is None:
-    raise RuntimeError(f"{script_path} did not call nonfig.script.run(...)")
-  return registered
+  raise ScriptLoadError(f"{script_path} did not call nonfig.script.run(...)")
 
 
 def dump_payload(spec: ScriptSpec, *, compact: bool = False) -> dict[str, Any]:
@@ -204,7 +305,7 @@ def dump_payload(spec: ScriptSpec, *, compact: bool = False) -> dict[str, Any]:
   config = spec.config()
   return {
     "version": SCRIPT_CONFIG_VERSION,
-    "config": _jsonable(config),
+    "config": _config_jsonable(config),
     "search": {
       name: search_space_payload(
         _searchable_config(config, name), sep=spec.sep, compact=compact
@@ -217,21 +318,23 @@ def dump_payload(spec: ScriptSpec, *, compact: bool = False) -> dict[str, Any]:
 def describe_config(spec: ScriptSpec) -> str:
   """Return a readable field listing for a registered script config."""
   lines = [f"Configuration for {spec.target.__name__}:"]
-  for line in _describe_model(spec.config()):
+  for line in _describe_model(spec.config_cls, defaults=spec.defaults):
     lines.append(f"  {line}")
   return "\n".join(lines) + "\n"
 
 
 def _describe_model(
-  config: MakeableModel[Any],
+  config_or_cls: MakeableModel[Any] | type[MakeableModel[Any]],
   *,
+  defaults: Mapping[str, Any] | None = None,
   prefix: str = "",
   active: set[type[Any]] | None = None,
 ) -> list[str]:
   if active is None:
     active = set()
 
-  config_cls = type(config)
+  is_instance = isinstance(config_or_cls, MakeableModel)
+  config_cls = type(config_or_cls) if is_instance else config_or_cls
   if config_cls in active:
     return []
   active.add(config_cls)
@@ -242,7 +345,20 @@ def _describe_model(
       if name.startswith("_"):
         continue
 
-      value = getattr(config, name)
+      if is_instance:
+        value: Any = getattr(config_or_cls, name)
+      else:
+        value = field_info.get_default(call_default_factory=True)
+        if defaults and name in defaults:
+          override = defaults[name]
+          value = (
+            _merge_config_value(
+              value, override, path=f"{prefix}.{name}" if prefix else name
+            )
+            if value is not PydanticUndefined
+            else override
+          )
+
       path = f"{prefix}.{name}" if prefix else name
       if isinstance(value, MakeableModel):
         lines.append(f"{path} (nested config)")
@@ -252,7 +368,10 @@ def _describe_model(
         continue
 
       annotation = _annotation_name(field_info.annotation)
-      lines.append(f"{path} [{annotation}] = {value!r}")
+      if value is PydanticUndefined:
+        lines.append(f"{path} [{annotation}] (required)")
+      else:
+        lines.append(f"{path} [{annotation}] = {value!r}")
   finally:
     active.remove(config_cls)
   return lines
@@ -266,6 +385,45 @@ def execute(
   config_overrides: Mapping[str, Any] | None = None,
 ) -> Any:
   """Execute a registered script with static configs made once."""
+  return spec.target(
+    **prepare(
+      spec,
+      config_path=config_path,
+      search_config_path=search_config_path,
+      config_overrides=config_overrides,
+    )
+  )
+
+
+def prepare(
+  spec: ScriptSpec,
+  *,
+  config_path: str | Path | None = None,
+  search_config_path: str | Path | None = None,
+  config_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Build the keyword arguments :func:`execute` passes to the script target."""
+  config, search_overrides = _resolve_config(
+    spec,
+    config_path=config_path,
+    search_config_path=search_config_path,
+    config_overrides=config_overrides,
+  )
+  return _execution_kwargs(spec, config, search_overrides)
+
+
+def _resolve_config(
+  spec: ScriptSpec,
+  *,
+  config_path: str | Path | None = None,
+  search_config_path: str | Path | None = None,
+  config_overrides: Mapping[str, Any] | None = None,
+) -> tuple[MakeableModel[Any], dict[str, dict[str, Any]]]:
+  """Read config files and overrides and validate the script's Config.
+
+  Runs no user code beyond Config validators, so every error raised here is
+  a configuration problem.
+  """
   config = spec.config(
     _merge_config_overrides(
       _load_config_overrides(config_path),
@@ -276,8 +434,28 @@ def execute(
     _load_search_overrides(config_path, allow_absent=True),
     _load_search_overrides(search_config_path),
   )
-  kwargs = _execution_kwargs(spec, config, search_overrides)
-  return spec.target(**kwargs)
+  return config, search_overrides
+
+
+def _user_errors[T](build: Callable[[], T]) -> T:
+  """Run ``build``, reporting configuration problems as ScriptConfigError."""
+  try:
+    return build()
+  except ScriptConfigError:
+    raise
+  except ValidationError as error:
+    raise ScriptConfigError(format_validation_error(error)) from error
+  except (ValueError, TypeError, OSError) as error:
+    raise ScriptConfigError(str(error)) from error
+
+
+def format_validation_error(error: ValidationError) -> str:
+  """Format a Pydantic error as ``invalid configuration`` plus one line per field."""
+  lines = ["invalid configuration:"]
+  for detail in error.errors(include_url=False):
+    path = ".".join(str(part) for part in detail["loc"]) or "<root>"
+    lines.append(f"  {path}: {detail['msg']}")
+  return "\n".join(lines)
 
 
 _UNTOUCHED = object()
@@ -303,7 +481,7 @@ def _exact_json_value(
         f"Unsupported {context} {item!r} in exact search payload; use compact=True"
       )
     return value
-  if isinstance(value, list | tuple | Mapping):
+  if isinstance(value, list | tuple | Mapping | set | frozenset):
     active = set() if active is None else active
     value_id = id(cast("Any", value))
     if value_id in active:
@@ -325,6 +503,13 @@ def _exact_json_value(
             key: _exact_json_value(val, val, context=context, active=active)
             for key, val in value.items()
           },
+        }
+      if isinstance(value, set | frozenset):
+        return {
+          "$nonfig": "set" if isinstance(value, set) else "frozenset",
+          "items": [
+            _exact_json_value(v, v, context=context, active=active) for v in value
+          ],
         }
       return {
         "$nonfig": "tuple",
@@ -368,6 +553,12 @@ def _exact_value_from_json(value: Any) -> Any:
     if not isinstance(items, list):
       raise ValueError("Exact tuple value requires an 'items' list")
     return tuple(_exact_value_from_json(item) for item in items)
+  if kind in {"set", "frozenset"}:
+    items = mapping.get("items")
+    if not isinstance(items, list):
+      raise ValueError(f"Exact {kind} value requires an 'items' list")
+    decoded = (_exact_value_from_json(item) for item in items)
+    return set(decoded) if kind == "set" else frozenset(decoded)
   raw = mapping.get("value")
   if kind == "datetime" and isinstance(raw, str):
     return datetime.fromisoformat(raw)
@@ -410,7 +601,7 @@ def _tags(entry: Mapping[str, Any]) -> tuple[str, ...]:
 def _serialize_tag_item(
   item: Any, *, is_suggested: bool = False
 ) -> dict[str, Any] | None:
-  if item is HyperMarker or isinstance(item, HyperMarker):
+  if item is HyperMarker or isinstance(item, HyperMarker) or is_leaf_metadata(item):
     return None
   if isinstance(item, type):
     if issubclass(item, HyperMarker):
@@ -833,34 +1024,61 @@ def _searchable_config(config: MakeableModel[Any], name: str) -> MakeableModel[A
   return cast("MakeableModel[Any]", value)
 
 
-def _merge_config_value(current: Any, update: Any) -> Any:
+def _check_field(
+  config_cls: type[MakeableModel[Any]], key: str, path: str = ""
+) -> None:
+  """Reject unknown config keys with a suggestion for likely typos."""
+  if key in config_cls.model_fields:
+    return
+  full = f"{path}.{key}" if path else key
+  close = difflib.get_close_matches(key, list(config_cls.model_fields), n=1)
+  hint = (
+    f"; did you mean {f'{path}.{close[0]}' if path else close[0]!r}?" if close else ""
+  )
+  raise ValueError(f"Unknown config field {full!r}{hint}")
+
+
+def _prefixed(error: ValidationError, path: str) -> ValidationError:
+  """Re-anchor a nested model's validation errors at ``path`` in the root config."""
+  prefix = tuple(path.split("."))
+  return ValidationError.from_exception_data(
+    error.title,
+    [
+      cast("Any", {**detail, "loc": (*prefix, *detail["loc"])})
+      for detail in error.errors(include_url=False)
+    ],
+  )
+
+
+def _merge_config_value(current: Any, update: Any, *, path: str = "") -> Any:
   if isinstance(current, MakeableModel) and isinstance(update, Mapping):
     mapping_update = cast("Mapping[str, Any]", update)
     model_current = cast("MakeableModel[Any]", current)
-    values = {
-      name: getattr(model_current, name) for name in type(model_current).model_fields
-    }
+    model_cls = type(model_current)
+    values = {name: getattr(model_current, name) for name in model_cls.model_fields}
     for key, value in mapping_update.items():
-      if key not in type(model_current).model_fields:
-        raise ValueError(
-          f"Unknown config field {key!r} for {type(model_current).__name__}"
-        )
-      values[str(key)] = _merge_config_value(getattr(model_current, str(key)), value)
-    return type(model_current)(**values)
+      _check_field(model_cls, str(key), path)
+      values[str(key)] = _merge_config_value(
+        getattr(model_current, str(key)), value, path=f"{path}.{key}"
+      )
+    try:
+      return model_cls(**values)
+    except ValidationError as error:
+      raise _prefixed(error, path) from None
 
   if isinstance(current, Mapping) and isinstance(update, Mapping):
     mapping_current = cast("Mapping[Any, Any]", current)
     mapping_update = cast("Mapping[Any, Any]", update)
     merged = dict(mapping_current)
     for key, value in mapping_update.items():
-      merged[key] = _merge_config_value(merged.get(key), value)
+      merged[key] = _merge_config_value(merged.get(key), value, path=f"{path}.{key}")
     return merged
 
   if isinstance(current, list | tuple) and isinstance(update, list | tuple):
     seq_current = cast("Sequence[Any]", current)
     seq_update = cast("Sequence[Any]", update)
     merged_items = [
-      _merge_config_value(seq_current[index], value)
+      _merge_config_value(seq_current[index], value, path=f"{path}.{index}")
       if index < len(seq_current)
       else value
       for index, value in enumerate(seq_update)
@@ -901,7 +1119,10 @@ def _load_config_overrides(path: str | Path | None) -> dict[str, Any]:
   config_payload = mapping_payload.get("config", mapping_payload)
   if not isinstance(config_payload, Mapping):
     raise TypeError("Config JSON 'config' must contain an object")
-  return dict(cast("Mapping[str, Any]", config_payload))
+  return cast(
+    "dict[str, Any]",
+    _exact_value_from_json(dict(cast("Mapping[str, Any]", config_payload))),
+  )
 
 
 def _load_search_overrides(
@@ -949,7 +1170,13 @@ def _merge_search_overrides(
 
 
 def _load_json(path: str | Path) -> Any:
-  return json.loads(Path(path).read_text(encoding="utf-8"))
+  file_path = Path(path)
+  suffix = file_path.suffix.lower()
+  if suffix == ".toml":
+    return load_toml(file_path)
+  if suffix in {".yaml", ".yml"}:
+    return load_yaml(file_path)
+  return json.loads(file_path.read_text(encoding="utf-8"))
 
 
 def _parse_run_args(args: Sequence[str]) -> dict[str, Any]:
@@ -963,11 +1190,23 @@ def _parse_run_args(args: Sequence[str]) -> dict[str, Any]:
         raise ValueError("--config requires a path")
       result["config_path"] = args[index + 1]
       index += 2
+    elif arg.startswith("--config="):
+      path_value = arg.split("=", 1)[1]
+      if not path_value:
+        raise ValueError("--config requires a path")
+      result["config_path"] = path_value
+      index += 1
     elif arg == "--search-config":
       if index + 1 >= len(args):
         raise ValueError("--search-config requires a path")
       result["search_config_path"] = args[index + 1]
       index += 2
+    elif arg.startswith("--search-config="):
+      path_value = arg.split("=", 1)[1]
+      if not path_value:
+        raise ValueError("--search-config requires a path")
+      result["search_config_path"] = path_value
+      index += 1
     else:
       overrides.append(arg)
       index += 1
@@ -1249,8 +1488,78 @@ def _annotation_from_name(name: str | None, values: Any = None) -> Any:
   return Any
 
 
+def _config_jsonable(
+  value: Any, *, path: str = "config", active: set[int] | None = None
+) -> Any:
+  """Encode script config values losslessly where the config format supports it."""
+  if callable(value):
+    return _OMIT
+  if isinstance(value, MakeableModel):
+    result: dict[str, Any] = {}
+    model_value = cast("MakeableModel[Any]", value)
+    for name in type(model_value).model_fields:
+      if name.startswith("_"):
+        continue
+      serialized = _config_jsonable(
+        getattr(model_value, name), path=f"{path}.{name}", active=active
+      )
+      if serialized is not _OMIT:
+        result[name] = serialized
+    return result
+  if isinstance(value, Mapping | list | tuple | set | frozenset):
+    active = set() if active is None else active
+    value_id = id(cast("Any", value))
+    if value_id in active:
+      raise TypeError(f"Cannot serialize config field {path}: cyclic value")
+    active.add(value_id)
+    try:
+      if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+          raise TypeError(
+            f"Cannot serialize config field {path}: mapping keys must be strings"
+          )
+        values = {
+          key: serialized
+          for key, item in value.items()
+          if (serialized := _config_jsonable(item, path=f"{path}.{key}", active=active))
+          is not _OMIT
+        }
+        # Escape a user mapping that happens to resemble one of our type tags.
+        return {"$nonfig": "dict", "items": values} if "$nonfig" in values else values
+      if isinstance(value, list):
+        list_value = cast("list[Any]", value)
+        return [
+          serialized
+          for index, item in enumerate(list_value)
+          if (
+            serialized := _config_jsonable(item, path=f"{path}[{index}]", active=active)
+          )
+          is not _OMIT
+        ]
+      items = [
+        _config_jsonable(item, path=f"{path}[]", active=active) for item in value
+      ]
+      if any(item is _OMIT for item in items):
+        raise TypeError(
+          f"Cannot serialize config field {path}: omitted value in container"
+        )
+      if isinstance(value, tuple):
+        return {"$nonfig": "tuple", "items": items}
+      return {
+        "$nonfig": "set" if isinstance(value, set) else "frozenset",
+        "items": items,
+      }
+    finally:
+      active.remove(value_id)
+  try:
+    return _exact_json_value(value, value, context=f"config field {path}")
+  except TypeError as exc:
+    raise TypeError(f"Cannot serialize config field {path}: {exc}") from exc
+
+
 def _jsonable(value: Any, *, opaque_repr: bool = True) -> Any:
   """Return a JSON-compatible value, omitting callable runtime hooks."""
+  # Kept as the general serializer for internal compact search payloads.
   if isinstance(value, MakeableModel):
     result: dict[str, Any] = {}
     model_value = cast("MakeableModel[Any]", value)

@@ -1,3 +1,4 @@
+import difflib
 import os
 from pathlib import Path
 import shutil
@@ -35,7 +36,18 @@ def main() -> None:
     }
     actual = {p.relative_to(copied): p.read_bytes() for p in copied.rglob("*.pyi")}
     if actual != expected:
-      print("Error: generated stubs differ from workspace stubs.")
+      changed = sorted(expected.keys() | actual.keys())
+      differences = [path for path in changed if expected.get(path) != actual.get(path)]
+      print(f"Error: {len(differences)} generated stub(s) differ from workspace:")
+      for path in differences:
+        print(f"\n--- {path} (workspace)\n+++ {path} (generated)")
+        before = expected.get(path, b"").decode("utf-8").splitlines(keepends=True)
+        after = actual.get(path, b"").decode("utf-8").splitlines(keepends=True)
+        print(
+          "".join(
+            difflib.unified_diff(before, after, fromfile=str(path), tofile=str(path))
+          )
+        )
       sys.exit(1)
     result = subprocess.run(
       [

@@ -246,6 +246,21 @@ def test_required_hyper_with_constraints() -> None:
     func.Config(p=-5)  # Less than Ge[0]
 
 
+def test_constraints_reject_booleans_and_non_finite_floats() -> None:
+  """Boolean and non-finite float constraint values must be rejected."""
+  for marker in (Ge, Gt, Le, Lt, MultipleOf):
+    with pytest.raises(TypeError, match="numeric"):
+      _ = marker[True]
+    with pytest.raises(ValueError, match="finite"):
+      _ = marker[float("nan")]
+    with pytest.raises(ValueError, match="finite"):
+      _ = marker[float("inf")]
+
+  for marker in (MinLen, MaxLen):
+    with pytest.raises(TypeError, match="integer"):
+      _ = marker[True]
+
+
 def test_overlapping_lt_and_le() -> None:
   """Test Lt and Le with same value (Lt is more restrictive)."""
 

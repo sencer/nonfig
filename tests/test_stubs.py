@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import subprocess  # noqa: S404
+import tempfile
 from textwrap import dedent
 
 import pytest
@@ -178,7 +180,10 @@ def test_generate_function_stub():
     return_type="float",
   )
   code = _generate_function_stub(info, set(), configurable_names=set())
-  assert "class _my_func_Bound(Protocol):" in code
+  assert "class _my_func_Bound:  # noqa: N801" in code
+  # As a value, fn.Type is a preset handle: fn.Type["k": v].Config(), (...)(x).
+  assert "    Config = _my_func_Config" in code
+  assert "    def __new__(cls, data: list, window: int = ...) -> float: ..." in code
   assert "def keywords(self) -> Mapping[str, Any]: ..." in code
   assert "class _my_func_Config(_NCMakeableModel[_my_func_Bound]):" in code
   assert "class my_func:" in code
@@ -232,10 +237,8 @@ def test_generate_function_stub_properties_readonly():
   assert "@property" in code
   assert "def window(self) -> int: ..." in code
 
-  assert (
-    "window: int"
-    not in code.split("class _my_func_Bound(Protocol):")[1].split("def __call__")[0]
-  )
+  bound = code.split("class _my_func_Bound:")[1].split("def __call__")[0]
+  assert "    window: int\n" not in bound
 
 
 def test_generate_stub_content(temp_source_file: Path):
@@ -667,16 +670,19 @@ def test_nested_config_type_transformation(tmp_path: Path):
   # The Config class's __init__ should use .Config types for nested configurables
   # This is critical for type-correct nested config instantiation
 
-  # For OuterModel.Config, the optimizer param should be InnerOptimizer.Config
-  assert "optimizer: InnerOptimizer.Config" in stub_content
+  # OuterModel.Config takes any Config that makes an InnerOptimizer
   assert (
-    "optimizer: InnerOptimizer.Config | InnerOptimizer.ConfigDict = DEFAULT"
+    "optimizer: _NCMakeableModel[InnerOptimizer] | InnerOptimizer.ConfigDict"
+    + " | InnerOptimizer = DEFAULT"
     in stub_content
   )
 
-  # For train.Config, the model param should be OuterModel.Config
-  assert "model: OuterModel.Config" in stub_content
-  assert "model: OuterModel.Config | OuterModel.ConfigDict = DEFAULT" in stub_content
+  # train.Config takes any Config that makes an OuterModel
+  assert (
+    "model: _NCMakeableModel[OuterModel] | OuterModel.ConfigDict | OuterModel"
+    + " = DEFAULT"
+    in stub_content
+  )
   assert "class ConfigDict(TypedDict, total=False):" in stub_content
 
   # Primitive types should NOT be transformed
@@ -709,7 +715,7 @@ def test_required_nested_config_type_transformation(tmp_path: Path):
 
   # Even without DEFAULT, non-primitive Hyper types should become .Config
   # because you always pass Config objects to Config.__init__
-  assert "optimizer: Optimizer.Config | Optimizer.ConfigDict" in stub_content
+  assert "optimizer: _NCMakeableModel[Optimizer] | Optimizer.ConfigDict" in stub_content
 
   # Primitive types unchanged
   assert "hidden_size: int" in stub_content
@@ -1440,3 +1446,124 @@ def test_generate_stub_with_overrides():
   finally:
     if tmp_path.exists():
       tmp_path.unlink()
+
+
+def test_external_attribute_type_callable_stub_generation() -> None:
+  """Test that external attribute .Type annotations generate proper unions."""
+  source = dedent("""
+        from nonfig import configurable
+        import pkg.mod
+
+        @configurable
+        class MyStrategy:
+            fn: pkg.mod.indicator.Type = pkg.mod.indicator
+    """)
+
+  with tempfile.NamedTemporaryFile(
+    suffix=".py", mode="w", delete=False, encoding="utf-8"
+  ) as tmp:
+    tmp.write(source)
+    tmp_path = Path(tmp.name)
+
+  try:
+    infos, aliases = scan_module(tmp_path)
+    assert len(infos) == 1
+    assert infos[0].name == "MyStrategy"
+    assert len(infos[0].params) == 1
+    assert infos[0].params[0].name == "fn"
+    assert infos[0].params[0].type_annotation == "pkg.mod.indicator.Type"
+
+    content = generate_stub_content(infos, tmp_path, aliases)
+    expected_type = (
+      "pkg.mod.indicator.Config | pkg.mod.indicator.ConfigDict | pkg.mod.indicator.Type"
+    )
+    assert f"fn: {expected_type}" in content
+  finally:
+    if tmp_path.exists():
+      tmp_path.unlink()
+
+
+def test_async_function_stub_preserves_call_signature_kinds() -> None:
+  """Async BoundFunctions and positional/variadic arguments type correctly."""
+  root = Path(__file__).parents[1]
+  with tempfile.TemporaryDirectory(dir=root) as temporary_directory:
+    tmp_path = Path(temporary_directory)
+    source = dedent("""
+          from nonfig import Hyper, configurable
+
+          @configurable
+          async def fetch(
+              resource: str,
+              /,
+              *chunks: bytes,
+              attempts: Hyper[int] = 3,
+              timeout: float = 1.0,
+              **headers: str,
+          ) -> int:
+              return len(resource)
+      """)
+    module = tmp_path / "typed_api.py"
+    module.write_text(source, encoding="utf-8")
+    infos, aliases = scan_module(module)
+
+    assert len(infos) == 1
+    assert infos[0].is_async
+    assert infos[0].parameter_kinds == {
+      "resource": "positional_only",
+      "chunks": "var_positional",
+      "attempts": "keyword_only",
+      "timeout": "keyword_only",
+      "headers": "var_keyword",
+    }
+    content = generate_stub_content(infos, module, aliases)
+    assert "Coroutine[Any, Any, int]" in content
+    module.with_suffix(".pyi").write_text(content, encoding="utf-8")
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+      """from collections.abc import Coroutine
+from typing import Any
+from typed_api import fetch
+
+async def use() -> None:
+    bound = fetch.Config(attempts=4).make()
+    result: Coroutine[Any, Any, int] = bound("url", b"chunk", timeout=2.0, mode="safe")
+    await result
+""",
+      encoding="utf-8",
+    )
+    command = [
+      "basedpyright",
+      str(consumer),
+      "--project",
+      str(root / "pyproject.toml"),
+      "--level",
+      "error",
+    ]
+    positive = subprocess.run(
+      command,
+      capture_output=True,
+      text=True,
+      check=False,
+      cwd=root,
+    )
+    assert positive.returncode == 0, positive.stdout + positive.stderr
+
+    consumer.write_text(
+      """from typed_api import fetch
+
+def use() -> None:
+    fetch.Config(attempts=4).make()(resource="url")
+""",
+      encoding="utf-8",
+    )
+    negative = subprocess.run(
+      command,
+      capture_output=True,
+      text=True,
+      check=False,
+      cwd=root,
+    )
+
+    # A valid call type-checks; an invalid positional-only keyword is rejected.
+    assert negative.returncode != 0
+    assert "Expected 1 more positional argument" in negative.stdout + negative.stderr

@@ -56,14 +56,16 @@ class InvalidPatternError(ValueError):
 
 
 def _check_numeric(value: Any, name: str) -> None:
-  """Validate that a constraint value is numeric."""
-  if not isinstance(value, int | float):
+  """Validate that a constraint value is a finite numeric value (not a bool)."""
+  if isinstance(value, bool) or not isinstance(value, int | float):
     raise TypeError(f"{name} requires a numeric value, got {type(value).__name__}")
+  if isinstance(value, float) and not math.isfinite(value):
+    raise ValueError(f"{name} requires a finite numeric value, got {value!r}")
 
 
 def _check_int(value: Any, name: str) -> None:
-  """Validate that a constraint value is an integer."""
-  if not isinstance(value, int):
+  """Validate that a constraint value is an integer (not a bool)."""
+  if isinstance(value, bool) or not isinstance(value, int):
     raise TypeError(f"{name} requires an integer value, got {type(value).__name__}")
 
 

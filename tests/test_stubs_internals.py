@@ -52,7 +52,11 @@ def test_transform_to_config_leaf():
   assert _transform_to_config_type("MyClass", is_leaf=True) == "MyClass"
   assert (
     _transform_to_config_type("MyClass", is_leaf=False)
-    == "MyClass.Config | MyClass.ConfigDict"
+    == "_NCMakeableModel[MyClass] | MyClass.ConfigDict | MyClass"
+  )
+  assert (
+    _transform_to_config_type("MyClass", is_leaf=False, stored=True)
+    == "_NCMakeableModel[MyClass] | MyClass"
   )
 
 

@@ -578,7 +578,7 @@ LegacyHolder[int]
   assert result.stdout.count("reportInvalidTypeArguments") == 2
 
 
-def test_stubgen_warns_for_constructor_extending_generic_child(tmp_path) -> None:
+def test_stubgen_models_constructor_extending_generic_child(tmp_path) -> None:
   source = tmp_path / "extended.py"
   source.write_text(
     """from nonfig import configurable
@@ -596,12 +596,12 @@ class Extended(Middle):
     self.extra = extra
 """
   )
-  with pytest.warns(
-    UserWarning, match="constructor-extending generic subclass 'Extended'"
-  ):
-    stub = generate_stub_for_file(source)
+  stub = generate_stub_for_file(source)
   assert stub is not None
   content = stub.read_text()
   assert "class Middle(Box[int]):" in content
+  # Extended is configured automatically and has its own fields.
   assert "class Extended(Middle):" in content
-  assert content.count("class Config(") == 1
+  assert content.count("class Config(") == 2
+  assert "def make(self) -> Extended: ..." in content
+  assert "def __init__(self, *, value: int = ..., extra: bool = ...)" in content

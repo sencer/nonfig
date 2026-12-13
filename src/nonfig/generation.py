@@ -11,7 +11,9 @@ and functions.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+import copy
 import dataclasses
+import functools
 import inspect
 import threading
 from typing import (
@@ -20,9 +22,16 @@ from typing import (
   Any,
   cast,
   overload,
+  override,
 )
 
-from pydantic import ConfigDict, PydanticUserError, TypeAdapter, create_model
+from pydantic import (
+  ConfigDict,
+  PydanticUserError,
+  TypeAdapter,
+  ValidationError,
+  create_model,
+)
 from pydantic_core import PydanticUndefined
 
 from nonfig.extraction import (
@@ -44,7 +53,7 @@ from nonfig.models import (
 if TYPE_CHECKING:
   from pydantic.fields import FieldInfo
 
-  from nonfig.typedefs import Configurable, ConfigurableFunc
+  from nonfig.typedefs import ConfigurableFunc
 
 __all__ = ["configurable", "wrap_external"]
 
@@ -102,10 +111,27 @@ def _reject_configured_positional_only(
     )
 
 
-def _validate_static_defaults(params: dict[str, tuple[Any, FieldInfo]]) -> None:
-  """Validate and coerce declared defaults once, when the Config is created."""
+def _reject_reserved_names(params: Iterable[str], where: str) -> None:
+  """Reject parameter names that clash with Config (Pydantic or nonfig) attributes."""
+  for name in params:
+    if name in _ALL_RESERVED_NAMES:
+      source = "Pydantic" if name in _RESERVED_PYDANTIC_NAMES else "nonfig"
+      raise ValueError(
+        f"Parameter '{name}' is reserved by {source} and cannot be used as a "
+        + f"Config field. Please rename this parameter in {where}."
+      )
+
+
+def _validate_static_defaults(
+  params: dict[str, tuple[Any, FieldInfo]], target_name: str
+) -> None:
+  """Validate and coerce declared defaults once, when the Config is created.
+
+  Raises:
+    ValidationError: Titled ``<target> defaults`` and located at the field.
+  """
   adapter_config = ConfigDict(arbitrary_types_allowed=True)
-  for annotation, field_info in params.values():
+  for name, (annotation, field_info) in params.items():
     if field_info.default is PydanticUndefined:
       continue
     try:
@@ -119,6 +145,14 @@ def _validate_static_defaults(params: dict[str, tuple[Any, FieldInfo]]) -> None:
     except PydanticUserError as error:
       if error.code != "class-not-fully-defined":
         raise
+    except ValidationError as error:
+      raise ValidationError.from_exception_data(
+        f"{target_name} defaults",
+        [
+          cast("Any", {**detail, "loc": (name, *detail["loc"])})
+          for detail in error.errors(include_url=False)
+        ],
+      ) from None
 
 
 def _has_current_config(cls: type[Any]) -> bool:
@@ -176,19 +210,12 @@ def _get_type_params(cls: type[Any]) -> tuple[Any, ...] | None:
   return None
 
 
-# Note on Overlapping Overloads:
-# type[T] is a subtype of Callable[..., T] because classes are callable.
-# This causes pyright to warn about overlapping overloads. However, pyright
-# correctly resolves which overload to use: type[T] matches classes,
-# Callable[P, T] matches functions. The ignore comment is safe because:
-# 1. The more specific overload (type[T]) is listed first
-# 2. Runtime correctly dispatches via isinstance(target, type)
-# 3. Pyright uses the correct overload for both classes and functions
-
-
-# Overload for classes: captures __init__ signature via ParamSpec
+# Overload for classes: the class itself. A decorator cannot add attributes to
+# a class in Python's type system, so this keeps the class a class (usable in
+# annotations, as a base, with isinstance) and leaves ``.Config`` to the stubs
+# that nonfig-stubgen generates for importing modules.
 @overload
-def configurable[T, **P](target: type[T]) -> Configurable[T, P, T]: ...  # pyright: ignore[reportOverlappingOverload]
+def configurable[C: type[Any]](target: C) -> C: ...
 
 
 # Overload for functions: returns a Phantom Class type to enable .Type access
@@ -203,8 +230,6 @@ def configurable(target: Callable[..., Any]) -> Callable[..., Any]: ...
 
 def configurable[T](
   target: type[T] | Callable[..., Any],
-  *,
-  overrides: dict[str, Any] | None = None,
 ) -> type[T] | Callable[..., Any]:
   """
   Make a class or function configurable.
@@ -244,9 +269,9 @@ def configurable[T](
     ```
   """
   if isinstance(target, type):
-    return _configurable_class(target, overrides=overrides)
+    return _configurable_class(target)
   if callable(target):
-    return _configurable_function(target, overrides=overrides)
+    return _configurable_function(target)
   raise TypeError(
     f"@configurable requires a class or function, got {type(target).__name__}: {target!r}"
   )
@@ -517,13 +542,23 @@ def _handle_type_override(
   target_name: str,
 ) -> tuple[Any, FieldInfo]:
   """Process a type-level parameter override."""
-  from nonfig.extraction import _get_config_class, create_field_info, unwrap_hyper
+  from nonfig.extraction import (
+    _get_config_class,
+    create_field_info,
+    is_nested_config_validator,
+    unwrap_hyper,
+  )
   from nonfig.models import DefaultSentinel
 
   inner_type, constraints, new_is_leaf, ext_overrides = unwrap_hyper(resolved_type)
 
-  # Preserve original is_leaf/constraints/overrides if not provided by the new type
+  # Preserve original is_leaf/constraints/overrides if not provided by the new type.
+  # The validator generated for the old nested type must not survive: the new
+  # type gets its own.
   _, orig_constraints, orig_is_leaf, orig_ext_overrides = unwrap_hyper(current_type)
+  orig_constraints = tuple(
+    item for item in orig_constraints if not is_nested_config_validator(item)
+  )
   final_is_leaf = new_is_leaf or orig_is_leaf
   final_constraints = constraints or orig_constraints
   final_overrides = ext_overrides or orig_ext_overrides
@@ -557,12 +592,15 @@ def _handle_param_override(
   name: str,
   override_val: Any,
   current_type: Any,
-  default: Any,
+  field_info: FieldInfo,
   target_name: str,
 ) -> tuple[Any, FieldInfo]:
   """Process a single parameter override (type or value)."""
+  from pydantic.fields import FieldInfo
 
   from nonfig.extraction import create_field_info, unwrap_hyper
+
+  default = field_info.default
 
   resolved_type = override_val
 
@@ -597,9 +635,11 @@ def _handle_param_override(
       name, resolved_type, current_type, default, target_name
     )
 
-  # Value override: keep existing type, change default
+  # Value override: only the default changes. The field keeps its annotation
+  # and everything recorded on its FieldInfo (constraints, Hyper marker,
+  # description), so a specialized default is validated like the original.
   inner_type, constraints, is_leaf, ext_overrides = unwrap_hyper(current_type)
-  return create_field_info(
+  _, new_info = create_field_info(
     name,
     inner_type,
     resolved_type,  # The value from the dict becomes the new default
@@ -608,6 +648,15 @@ def _handle_param_override(
     is_leaf=is_leaf,
     overrides=ext_overrides,
   )
+  if new_info.default_factory is not None:
+    replacement: dict[str, Any] = {
+      "default": PydanticUndefined,
+      "default_factory": new_info.default_factory,
+    }
+  else:
+    replacement = {"default": new_info.default, "default_factory": None}
+  merged = FieldInfo.merge_field_infos(field_info, **replacement)  # pyright: ignore[reportDeprecated]
+  return current_type, merged
 
 
 def _handle_kwargs_override(
@@ -653,7 +702,7 @@ def _apply_wrap_overrides(
     if name in params:
       current_type, field_info = params[name]
       params[name] = _handle_param_override(
-        name, override_val, current_type, field_info.default, target_name
+        name, override_val, current_type, field_info, target_name
       )
     elif has_kwargs:
       params[name] = _handle_kwargs_override(name, override_val, target_name)
@@ -664,9 +713,16 @@ def _apply_wrap_overrides(
 
 
 def _configurable_class[T](
-  cls: type[T], *, overrides: dict[str, Any] | None = None
+  cls: type[T],
+  *,
+  overrides: dict[str, Any] | None = None,
+  target: type[Any] | None = None,
 ) -> type[T]:
-  """Apply configurable to a class or dataclass."""
+  """Apply configurable to a class or dataclass.
+
+  ``target`` is the class that ``Config.make()`` constructs. It differs from
+  ``cls`` only for specializations, whose Configs build the original class.
+  """
   # Fast path: check if THIS class has its OWN Config (not inherited)
   if not overrides and _has_current_config(cls):
     return cls
@@ -676,80 +732,245 @@ def _configurable_class[T](
     if not overrides and _has_current_config(cls):
       return cls
 
-    # Extract parameters
-    unresolved_defaults: dict[str, tuple[str, ...]] = {}
-    params = extract_class_params(cls, unresolved_defaults)
-    _reject_configured_positional_only(cls, set(params))
-
-    # Apply overrides if present
-    if overrides:
-      _apply_wrap_overrides(cls, params, overrides)
-
-    # Create the Config class (includes validation hook if present)
-    config_cls = _create_class_config(
-      cls,
-      params,
-      unresolved_defaults=unresolved_defaults,
-    )
-    config_cls.__nonfig_target_init__ = cls.__init__
-
-    if not overrides:
-      # Attach to the original class
-      cls.Config = config_cls
-      _get_config_class_for_type.cache_clear()
-
-      # Add specialization support via brackets: Client[module: Sub]
-      # Capture the original __class_getitem__ before we overwrite it.
-      # This handles the case where the class defines its OWN __class_getitem__
-      # (e.g. a custom one in the class body). super() can only see *inherited*
-      # methods, so it would miss a method living in cls.__dict__ itself.
-      original_cgi = cls.__dict__.get("__class_getitem__")
-
-      def _specialize_class(cls_arg: type[Any], overrides_arg: Any) -> Any:
-        if not isinstance(overrides_arg, dict):
-          # Fallback for standard generics: Client[T]
-          # 1. If the class had its own __class_getitem__ before we overwrote it, use it.
-          if original_cgi is not None:
-            if isinstance(original_cgi, classmethod):
-              # Access the underlying function safely. We cast to Any to bypass
-              # reportUnknownMemberType since __func__ on classmethod is often opaque to static checkers.
-              fn = cast("Any", original_cgi).__func__
-              return fn(cls_arg, overrides_arg)
-            # It's already a direct callable
-            return original_cgi(cls_arg, overrides_arg)
-          # 2. Otherwise delegate to the inherited one via super() (e.g. Generic.__class_getitem__).
-          s = cast("Any", super(cls, cls_arg))
-          if hasattr(s, "__class_getitem__"):
-            return s.__class_getitem__(overrides_arg)
-          raise TypeError(
-            f"Specialization requires a dictionary of overrides, got {type(overrides_arg).__name__}"
-          )
-
-        # Create a new subclass that inherits from the original
-        # We don't need to define any new methods, just make it configurable with overrides
-        class Specialized(cls_arg):
-          __nonfig_specialized__ = True
-
-        Specialized.__name__ = f"{cls_arg.__name__}_Spec"
-        Specialized.__module__ = cls_arg.__module__
-
-        # Apply configurable with overrides
-        return configurable(Specialized, overrides=overrides_arg)
-
-      # Use setattr because __class_getitem__ is special
-      setattr(cls, "__class_getitem__", classmethod(_specialize_class))
-
-      # Inject __init_subclass__ for recursive configurability
-      # This ensures subclasses are also marked as configurable
-      _inject_init_subclass(cls)
-    else:
-      # For specialized classes, we only return the class with Config attached to it
-      # but we don't want to inject __init_subclass__ again or add brackets to it
-      # (though they will have them via inheritance)
-      cls.Config = config_cls
-      _get_config_class_for_type.cache_clear()
-
+    # Direct construction (``Cls()``) resolves DEFAULT like Config.make() does.
+    original_init = _install_default_resolution(cls)
+    try:
+      _attach_class_config(cls, overrides, target)
+    except BaseException:
+      if original_init is not None:
+        cls.__init__ = original_init
+      raise
     return cls
+
+
+def _attach_class_config(
+  cls: type[Any], overrides: dict[str, Any] | None, target: type[Any] | None
+) -> None:
+  """Build ``cls.Config``; plain (non-preset) classes also get ``cls[...]``."""
+  unresolved_defaults: dict[str, tuple[str, ...]] = {}
+  params = extract_class_params(cls, unresolved_defaults)
+  _reject_configured_positional_only(cls, set(params))
+  if overrides:
+    _apply_wrap_overrides(cls, params, overrides)
+
+  # Create the Config class (includes validation hook if present)
+  config_cls = _create_class_config(
+    cls,
+    params,
+    unresolved_defaults=unresolved_defaults,
+    target=target,
+  )
+  config_cls.__nonfig_target_init__ = cls.__init__
+  if not overrides:
+    # Make the Config importable as ``module.Class.Config`` so it pickles.
+    config_cls.__module__ = cls.__module__
+    config_cls.__qualname__ = f"{cls.__qualname__}.Config"
+  cls.Config = config_cls
+  _get_config_class_for_type.cache_clear()
+
+  # Presets inherit bracket support and subclass auto-configuration.
+  if not overrides:
+    _install_class_getitem(cls)
+    _inject_init_subclass(cls)
+
+
+def _install_class_getitem(cls: type[Any]) -> None:
+  """Make ``cls["name": value]`` / ``cls[{...}]`` create presets.
+
+  Any other subscription (``Box[int]``) is delegated to the class's own
+  ``__class_getitem__`` or to its base (e.g. ``Generic``).
+  """
+  # super() can only see *inherited* methods, so capture one defined in the
+  # class body before overwriting it.
+  original_cgi = cls.__dict__.get("__class_getitem__")
+
+  def _specialize_class(cls_arg: type[Any], overrides_arg: Any) -> Any:
+    overrides = _normalize_overrides(overrides_arg)
+    if overrides is not None:
+      return specialize(cls_arg, overrides)
+    if isinstance(original_cgi, classmethod):
+      return cast("Any", original_cgi).__func__(cls_arg, overrides_arg)
+    if original_cgi is not None:
+      return original_cgi(cls_arg, overrides_arg)
+    inherited = cast("Any", super(cls, cls_arg))
+    if hasattr(inherited, "__class_getitem__"):
+      return inherited.__class_getitem__(overrides_arg)
+    arg_name = type(overrides_arg).__name__
+    raise TypeError(
+      "Specialization requires a dictionary or 'name': value slices, "
+      + f"got {arg_name}"
+    )
+
+  # Use setattr because __class_getitem__ is special
+  setattr(cls, "__class_getitem__", classmethod(_specialize_class))
+
+
+_DEFAULT_MISSING = object()
+
+
+def _made_default(
+  config_cls: type[MakeableModel[Any]] | None, name: str, current: Any
+) -> Any:
+  """A freshly made default for DEFAULT parameter ``name``.
+
+  Returns ``current`` (or a DEFAULT sentinel, if the argument was omitted) when
+  the Config cannot supply one, e.g. for an unbound generic parameter.
+  """
+  field = None if config_cls is None else config_cls.model_fields.get(name)
+  default = (
+    PydanticUndefined if field is None else field.get_default(call_default_factory=True)
+  )
+  if default is PydanticUndefined:
+    return DefaultSentinel() if current is _DEFAULT_MISSING else current
+  return recursive_make(default)
+
+
+def _wrapper_parameters(
+  params: list[inspect.Parameter], prefix: str, namespace: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+  """Source for a generated wrapper's parameter list and its call to the original.
+
+  Defaults other than DEFAULT are stored in ``namespace``.
+  """
+  kind = inspect.Parameter
+  last_positional_only = max(
+    (i for i, p in enumerate(params) if p.kind is kind.POSITIONAL_ONLY), default=None
+  )
+  signature: list[str] = []
+  call: list[str] = []
+  keyword_marker = False
+  for index, param in enumerate(params):
+    name = param.name
+    if param.kind is kind.VAR_POSITIONAL:
+      signature.append(f"*{name}")
+      call.append(f"*{name}")
+      keyword_marker = True
+      continue
+    if param.kind is kind.VAR_KEYWORD:
+      signature.append(f"**{name}")
+      call.append(f"**{name}")
+      continue
+    if param.kind is kind.KEYWORD_ONLY:
+      if not keyword_marker:
+        signature.append("*")
+        keyword_marker = True
+      call.append(f"{name}={name}")
+    else:
+      call.append(name)
+    if param.default is kind.empty:
+      signature.append(name)
+    elif isinstance(param.default, DefaultSentinel):
+      signature.append(f"{name}={prefix}missing")
+    else:
+      namespace[f"{prefix}default{index}"] = param.default
+      signature.append(f"{name}={prefix}default{index}")
+    if index == last_positional_only:
+      signature.append("/")
+
+  return signature, call
+
+
+def _default_resolving_wrapper(
+  func: Callable[..., Any],
+  config_for: Callable[[Any], type[MakeableModel[Any]] | None],
+  *,
+  pass_first: bool,
+) -> Callable[..., Any] | None:
+  """Wrap ``func`` so omitted or explicit DEFAULT arguments get made defaults.
+
+  Returns None if ``func`` has no DEFAULT parameter. ``config_for`` receives
+  the first argument (the instance, for ``__init__``) if ``pass_first``, else
+  None, and returns the Config whose field defaults to use.
+
+  The wrapper is generated with ``func``'s exact signature: CPython constructs
+  a class whose ``__init__`` takes ``*args, **kwargs`` several times more
+  slowly, and this wrapper runs on every direct call.
+  """
+  params = list(inspect.signature(func).parameters.values())
+  default_names = [p.name for p in params if isinstance(p.default, DefaultSentinel)]
+  if not default_names:
+    return None
+
+  # Names of the generated code's globals must not shadow a parameter.
+  prefix = "_nonfig_"
+  while any(p.name.startswith(prefix) for p in params):
+    prefix = f"_{prefix}"
+  namespace: dict[str, Any] = {
+    f"{prefix}func": func,
+    f"{prefix}missing": _DEFAULT_MISSING,
+    f"{prefix}sentinel": DefaultSentinel,
+    f"{prefix}made": _made_default,
+    f"{prefix}config_for": config_for,
+  }
+
+  signature, call = _wrapper_parameters(params, prefix, namespace)
+  kind = inspect.Parameter
+  first = params[0]
+  first_arg = (
+    first.name
+    if pass_first and first.kind in (kind.POSITIONAL_ONLY, kind.POSITIONAL_OR_KEYWORD)
+    else "None"
+  )
+  body = [
+    line
+    for name in default_names
+    for line in (
+      f"  if {name} is {prefix}missing or type({name}) is {prefix}sentinel:",
+      f"    {name} = {prefix}made({prefix}config_for({first_arg}), {name!r}, {name})",
+    )
+  ]
+  source = "\n".join([
+    f"def {prefix}wrapper({', '.join(signature)}):",
+    *body,
+    f"  return {prefix}func({', '.join(call)})",
+  ])
+  qualname = getattr(func, "__qualname__", "function")
+  # The source is built only from parameter names, which are identifiers.
+  exec(compile(source, f"<nonfig DEFAULT wrapper of {qualname}>", "exec"), namespace)  # noqa: S102
+  wrapper = namespace[f"{prefix}wrapper"]
+  functools.update_wrapper(wrapper, func)
+  wrapper.__nonfig_resolves_defaults__ = True
+  return wrapper
+
+
+def _install_default_resolution(cls: type[Any]) -> Callable[..., Any] | None:
+  """Wrap ``cls``'s own ``__init__`` if it has DEFAULT parameters.
+
+  Returns the original ``__init__`` when a wrapper was installed.
+  """
+  init = cls.__dict__.get("__init__")
+  if not inspect.isfunction(init) or getattr(
+    init, "__nonfig_resolves_defaults__", False
+  ):
+    return None
+
+  def config_for(instance: Any) -> type[MakeableModel[Any]] | None:
+    # Prefer the instance's own Config: subclasses and specializations may
+    # declare different defaults for the inherited field.
+    owners: tuple[Any, ...] = (type(instance), cls)
+    for owner in owners:
+      config_cls = getattr(owner, "Config", None)
+      if isinstance(config_cls, type) and issubclass(config_cls, MakeableModel):
+        return cast("type[MakeableModel[Any]]", config_cls)
+    return None
+
+  wrapper = _default_resolving_wrapper(init, config_for, pass_first=True)
+  if wrapper is None:
+    return None
+  cls.__init__ = wrapper
+  return init
+
+
+def _wrap_default_resolution_function(func: Callable[..., Any]) -> Callable[..., Any]:
+  """Return a wrapper of ``func`` that resolves DEFAULT arguments, if needed."""
+  if not inspect.isfunction(func):
+    return func
+
+  def config_for(_: Any) -> type[MakeableModel[Any]] | None:
+    return getattr(wrapper, "Config", None)
+
+  wrapper = _default_resolving_wrapper(func, config_for, pass_first=False)
+  return func if wrapper is None else wrapper
 
 
 def _inject_init_subclass(cls: type[Any]) -> None:
@@ -831,16 +1052,12 @@ def _create_class_config[T](
   params: dict[str, tuple[Any, FieldInfo]],
   *,
   unresolved_defaults: dict[str, tuple[str, ...]] | None = None,
+  target: type[Any] | None = None,
 ) -> type[MakeableModel[T]]:
-  """Create a Config class for a target class."""
-  # Check for reserved names
-  for name in params:
-    if name in _ALL_RESERVED_NAMES:
-      source = "Pydantic" if name in _RESERVED_PYDANTIC_NAMES else "nonfig"
-      raise ValueError(
-        f"Parameter '{name}' is reserved by {source} and cannot be used as a Config field. Please rename this parameter in your __init__ or dataclass."
-      )
-  _validate_static_defaults(params)
+  """Create a Config class for ``cls`` whose ``make()`` constructs ``target``."""
+  target = cls if target is None else target
+  _reject_reserved_names(params, "your __init__ or dataclass")
+  _validate_static_defaults(params, cls.__name__)
 
   # Check for __config_validate__ hook and create validator if present
   validators: dict[str, Any] = {}
@@ -865,9 +1082,9 @@ def _create_class_config[T](
       **params,
     ),
   )
-  config_cls.__nonfig_target__ = cls
-  config_cls.__nonfig_target_init__ = getattr(cls, "__init__", None)
-  _rebuild_model_namespace(config_cls, cls)
+  config_cls.__nonfig_target__ = target
+  config_cls.__nonfig_target_init__ = getattr(target, "__init__", None)
+  _rebuild_model_namespace(config_cls, target)
 
   if unresolved_defaults:
     original_init = config_cls.__init__
@@ -916,7 +1133,7 @@ def _create_class_config[T](
 
   # Add the make method directly
   make_method = _create_class_make_method(
-    cls, config_cls, is_leaf=is_leaf, maybe_nested=maybe_nested
+    cast("type[T]", target), config_cls, is_leaf=is_leaf, maybe_nested=maybe_nested
   )
   if unresolved_defaults:
     unresolved = dict(unresolved_defaults)
@@ -938,6 +1155,23 @@ def _create_class_config[T](
   return config_cls
 
 
+def _bypassable_init(cls: type[Any]) -> Callable[..., None] | None:
+  """The undecorated ``__init__`` if ``make()`` may call it directly.
+
+  make() always passes every field, so the DEFAULT-resolving ``__init__``
+  wrapper has nothing to do. For ordinary classes, ``object.__new__`` plus the
+  wrapped ``__init__`` is exactly what ``cls(**data)`` would run.
+  """
+  init = cls.__init__
+  if (
+    getattr(init, "__nonfig_resolves_defaults__", False)
+    and type(cls) is type
+    and cls.__new__ is object.__new__
+  ):
+    return cast("Callable[..., None]", init.__wrapped__)
+  return None
+
+
 def _create_class_make_method[T](
   cls: type[T],
   config_cls: type[MakeableModel[T]],
@@ -946,6 +1180,8 @@ def _create_class_make_method[T](
 ) -> Callable[[MakeableModel[T]], T]:
   """Create the make() method for a class Config."""
   expected_init = cls.__init__
+  raw_init = _bypassable_init(cls)
+  new = object.__new__
 
   if is_leaf:
 
@@ -956,11 +1192,16 @@ def _create_class_make_method[T](
       path = _active_make_path.get()
       obj_id = id(self)
       if obj_id in path:
-        type_name = type(self).__name__
-        raise RecursionError(f"Circular reference detected in config: {type_name}")
+        raise RecursionError(
+          f"Circular reference detected in config: {type(self).__name__}"
+        )
       token = _active_make_path.set((*path, obj_id))
       try:
-        return cls(**self.__dict__)
+        if raw_init is None:
+          return cls(**self.__dict__)
+        obj = new(cls)
+        raw_init(obj, **self.__dict__)
+        return obj
       finally:
         _active_make_path.reset(token)
 
@@ -975,8 +1216,9 @@ def _create_class_make_method[T](
     path = _active_make_path.get()
     obj_id = id(self)
     if obj_id in path:
-      type_name = type(self).__name__
-      raise RecursionError(f"Circular reference detected in config: {type_name}")
+      raise RecursionError(
+        f"Circular reference detected in config: {type(self).__name__}"
+      )
     token = _active_make_path.set((*path, obj_id))
     try:
       data = self.__dict__
@@ -994,10 +1236,12 @@ def _create_class_make_method[T](
         if made is not val:
           updates[name] = made
 
-      if not updates:
-        return cls(**data)
-
-      return cls(**(data | updates))
+      kwargs = data | updates if updates else data
+      if raw_init is None:
+        return cls(**kwargs)
+      obj = new(cls)
+      raw_init(obj, **kwargs)
+      return obj
     finally:
       _active_make_path.reset(token)
 
@@ -1005,15 +1249,27 @@ def _create_class_make_method[T](
 
 
 def _configurable_function(
-  func: Callable[..., Any], *, overrides: dict[str, Any] | None = None
+  func: Callable[..., Any],
+  *,
+  overrides: dict[str, Any] | None = None,
+  target: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-  """Apply configurable to a function."""
+  """Apply configurable to a function.
+
+  ``target`` is the function that ``Config.make()`` binds. It differs from
+  ``func`` only for specializations, whose Configs bind the original function.
+  """
   if not overrides and hasattr(func, "Config"):
     return func
 
   with _decoration_lock:
     if not overrides and hasattr(func, "Config"):
       return func
+
+    original = func
+    if not overrides:
+      # Direct calls resolve DEFAULT like Config.make() does.
+      func = _wrap_default_resolution_function(func)
 
     sig = inspect.signature(func)
     params_keys = list(sig.parameters.keys())
@@ -1025,11 +1281,21 @@ def _configurable_function(
     if overrides:
       _apply_wrap_overrides(func, hyper_params, overrides)
 
-    config_cls = _create_function_config(func, hyper_params)
+    config_cls = _create_function_config(func, hyper_params, target=target)
+    if not overrides:
+      # Make the Config importable as ``module.func.Config`` so it pickles.
+      config_cls.__module__ = getattr(func, "__module__", config_cls.__module__)
+      config_cls.__qualname__ = (
+        f"{getattr(func, '__qualname__', _callable_name(func))}.Config"
+      )
     type_proxy = _create_type_proxy(func, config_cls)
 
-    func.Config = config_cls
-    func.Type = type_proxy
+    # ``configurable(f)`` without reassignment keeps working: the original
+    # function carries the same attributes as the returned wrapper.
+    configured = {func, original}
+    for item in configured:
+      item.Config = config_cls
+      item.Type = type_proxy
     _get_config_class_for_type.cache_clear()
 
     if not overrides:
@@ -1039,25 +1305,29 @@ def _configurable_function(
           and field_info.default is not ...
           and field_info.default is not PydanticUndefined
         ):
-          setattr(func, name, field_info.default)
+          for item in configured:
+            setattr(item, name, field_info.default)
 
     return func
+
+
+def _callable_name(func: Any) -> str:
+  """Return a readable name for a function or callable object."""
+  return getattr(func, "__name__", type(func).__name__)
 
 
 def _create_function_config(
   func: Callable[..., Any],
   params: dict[str, tuple[Any, FieldInfo]],
+  *,
+  target: Callable[..., Any] | None = None,
 ) -> type[MakeableModel[Callable[..., Any]]]:
-  """Create a Config class for a function."""
+  """Create a Config class for ``func`` whose ``make()`` binds ``target``."""
+  target = func if target is None else target
   func_name = getattr(func, "__name__", type(func).__name__)
 
-  for name in params:
-    if name in _ALL_RESERVED_NAMES:
-      source = "Pydantic" if name in _RESERVED_PYDANTIC_NAMES else "nonfig"
-      raise ValueError(
-        f"Parameter '{name}' is reserved by {source} and cannot be used as a Config field. Please rename this parameter in function '{func_name}'."
-      )
-  _validate_static_defaults(params)
+  _reject_reserved_names(params, f"function '{func_name}'")
+  _validate_static_defaults(params, func_name)
 
   return_type = Callable[..., Any]
   config_name = _to_pascal_case(func_name) + "Config"
@@ -1070,9 +1340,9 @@ def _create_function_config(
       **params,
     ),
   )
-  config_cls.__nonfig_target__ = func
-  config_cls.__nonfig_target_init__ = getattr(func, "__init__", None)
-  _rebuild_model_namespace(config_cls, func)
+  config_cls.__nonfig_target__ = target
+  config_cls.__nonfig_target_init__ = getattr(target, "__init__", None)
+  _rebuild_model_namespace(config_cls, target)
 
   if func.__doc__:
     config_cls.__doc__ = f"Configuration for {func.__name__}.\n\n{func.__doc__}"
@@ -1083,7 +1353,7 @@ def _create_function_config(
   config_cls._is_always_leaf = is_leaf
 
   config_cls.make = _create_function_make_method(
-    func, is_leaf=is_leaf, maybe_nested=maybe_nested
+    target, is_leaf=is_leaf, maybe_nested=maybe_nested
   )
 
   return config_cls
@@ -1154,57 +1424,262 @@ def _create_type_proxy(
   When a ``@configurable`` function is used as a nested dependency
   (e.g. ``preprocessor: preprocess.Type = DEFAULT``), the ``.Type``
   attribute provides a class whose ``.Config`` resolves to the
-  function's Config class, enabling automatic nesting.
+  function's Config class, enabling automatic nesting. Subscripting it
+  (``fn.Type["param": value]`` or ``fn.Type[{"param": value}]``) returns a
+  specialization, exactly like subscripting a configurable class.
   """
 
   class _TypeProxy:
     Config = config_cls
 
     def __class_getitem__(cls, overrides_arg: Any) -> Any:
-      if not isinstance(overrides_arg, dict):
+      overrides = _normalize_overrides(overrides_arg)
+      if overrides is None:
+        arg_name = type(overrides_arg).__name__
         raise TypeError(
-          f"Specialization requires a dictionary of overrides, got {type(overrides_arg).__name__}"
+          "Specialization requires a dictionary or 'name': value slices, "
+          + f"got {arg_name}"
         )
-
-      cached_defaults: dict[str, Any] | None = None
-
-      # Create a new function that calls the original but with different Hyper defaults
-      def specialized_wrapper(*args: Any, **kwargs: Any) -> Any:
-        nonlocal cached_defaults
-        # If it has a Config, it means it was successfully decorated.
-        # We want to use the specialized defaults from its Config.
-        if cached_defaults is None and hasattr(specialized_wrapper, "Config"):
-          config_inst = cast("Any", specialized_wrapper).Config()
-          # Get the bound hyperparameters (make() result) to use as defaults
-          # But we must avoid calling recursive_make on them here to prevent recursion
-          # if any of them are also specialized functions.
-          # For a function Config, the bound params are available in .__dict__
-          # excluding Pydantic's internal fields.
-          cached_defaults = {
-            k: v for k, v in config_inst.__dict__.items() if not k.startswith("model_")
-          }
-
-        if cached_defaults is not None:
-          # Merge defaults with provided kwargs
-          # kwargs take precedence over specialized defaults
-          final_kwargs = cached_defaults | kwargs
-          return func(*args, **final_kwargs)
-
-        # Fallback for during decoration or if Config failed
-        return func(*args, **kwargs)
-
-      # Propagate name and doc
-      specialized_wrapper.__name__ = f"{func.__name__}_Spec"
-      specialized_wrapper.__doc__ = func.__doc__
-      specialized_wrapper.__module__ = func.__module__
-      specialized_wrapper.__signature__ = inspect.signature(func)
-      specialized_wrapper.__wrapped__ = func
-      specialized_wrapper.__nonfig_specialized__ = True
-      specialized_wrapper.__nonfig_origin__ = getattr(func, "__nonfig_origin__", func)
-
-      # Apply configurable with overrides
-      return configurable(specialized_wrapper, overrides=overrides_arg)
+      return specialize(func, overrides)
 
   _TypeProxy.__name__ = f"{func.__name__}Type"
   _TypeProxy.__qualname__ = f"{func.__qualname__}.Type"
   return _TypeProxy
+
+
+# ---------------------------------------------------------------------------
+# Specialization
+#
+# ``Target[{"name": value}]`` (or ``Target["name": value]``) creates a preset:
+# a handle whose Config has different defaults or component choices. A preset
+# is not a new runtime type. Its Config builds the *original* target, it is
+# accepted wherever the original is, and presets compose:
+# ``Target[a][b] == Target[{**a, **b}]``. Identical presets are cached so that
+# they compare, hash and pickle consistently.
+# ---------------------------------------------------------------------------
+
+_SPEC_CACHE: dict[tuple[Any, Any], Any] = {}
+
+
+def _normalize_overrides(arg: Any) -> dict[str, Any] | None:
+  """Turn subscription arguments into an overrides dict (None if not overrides)."""
+  if isinstance(arg, dict):
+    return dict(cast("dict[str, Any]", arg))
+  slices: tuple[Any, ...] = arg if isinstance(arg, tuple) else (arg,)
+  if not slices or not all(isinstance(item, slice) for item in slices):
+    return None
+  overrides: dict[str, Any] = {}
+  for item in cast("tuple[slice, ...]", slices):
+    if not isinstance(item.start, str) or item.step is not None:
+      raise TypeError(
+        "Specialization slices must look like 'name': value, got "
+        + f"{item.start!r}:{item.stop!r}"
+      )
+    overrides[item.start] = item.stop
+  return overrides
+
+
+def _merge_overrides(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+  """Deep-merge nested override dictionaries; anything else is replaced."""
+  merged = dict(base)
+  for key, value in update.items():
+    current = merged.get(key)
+    if isinstance(current, dict) and isinstance(value, dict):
+      merged[key] = _merge_overrides(
+        cast("dict[str, Any]", current), cast("dict[str, Any]", value)
+      )
+    else:
+      merged[key] = value
+  return merged
+
+
+def _freeze(value: Any) -> Any:
+  """Return a hashable cache key for overrides; raises TypeError if impossible."""
+  if isinstance(value, dict):
+    items = cast("dict[Any, Any]", value).items()
+    # Sorted, so that presets differing only in key order are the same object.
+    frozen = sorted(((key, _freeze(item)) for key, item in items), key=_key_order)
+    return ("dict", tuple(frozen))
+  if isinstance(value, list | tuple):
+    items = cast("list[Any] | tuple[Any, ...]", value)
+    return (type(items), tuple(_freeze(item) for item in items))
+  hash(value)
+  # Keep 1, 1.0 and True apart: they are equal but are different defaults.
+  return (type(value), value)
+
+
+def _key_order(item: tuple[Any, Any]) -> tuple[str, str]:
+  key = item[0]
+  return (type(key).__qualname__, repr(key))
+
+
+def specialization_of(handle: Any) -> tuple[Any, dict[str, Any]] | None:
+  """Return ``(origin, overrides)`` if ``handle`` is a specialization."""
+  namespace = getattr(handle, "__dict__", {})
+  spec = namespace.get("__nonfig_spec__")
+  return cast("tuple[Any, dict[str, Any]] | None", spec)
+
+
+def specialize(handle: Any, overrides: dict[str, Any]) -> Any:
+  """Return ``handle`` specialized with ``overrides`` (see module notes)."""
+  base = specialization_of(handle)
+  origin, merged = (
+    (base[0], _merge_overrides(base[1], overrides)) if base else (handle, overrides)
+  )
+  try:
+    key: tuple[Any, Any] | None = (origin, _freeze(merged))
+  except TypeError:
+    key = None
+
+  with _decoration_lock:
+    if key is not None and key in _SPEC_CACHE:
+      return _SPEC_CACHE[key]
+    if isinstance(origin, type):
+      result = _build_class_specialization(origin, merged)
+    else:
+      result = _build_function_specialization(origin, merged)
+    if key is not None:
+      _SPEC_CACHE[key] = result
+    return result
+
+
+def _build_class_specialization(origin: type[Any], overrides: dict[str, Any]) -> Any:
+  # The subclass is only a handle that carries the preset Config: the Config
+  # constructs ``origin`` itself.
+  namespace = {
+    "__nonfig_specialized__": True,
+    "__nonfig_origin__": origin,
+    "__nonfig_spec__": (origin, overrides),
+    "__module__": origin.__module__,
+    "__qualname__": f"{origin.__qualname__}_Spec",
+  }
+  handle = cast(
+    "type[Any]", type(origin)(f"{origin.__name__}_Spec", (origin,), namespace)
+  )
+  configured: Any = _configurable_class(handle, overrides=overrides, target=origin)
+  _mark_preset_config(configured.Config, origin, overrides)
+  return configured
+
+
+def _build_function_specialization(
+  origin: Callable[..., Any], overrides: dict[str, Any]
+) -> Any:
+  positional_kinds = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+  )
+  position = {
+    name: index
+    for index, (name, param) in enumerate(inspect.signature(origin).parameters.items())
+    if param.kind in positional_kinds
+  }
+  # The preset's default Config, validated on the first call (the Config is
+  # attached after this function is defined).
+  default_config: list[Any] = []
+
+  def specialized(*args: Any, **kwargs: Any) -> Any:
+    # Calling a preset directly behaves like calling its default Config:
+    # each call gets fresh default objects, never ones shared with a prior call.
+    if not default_config:
+      default_config.append(cast("Any", specialized).Config())
+    for name, value in default_config[0].__dict__.items():
+      index = position.get(name)
+      if index is not None and index < len(args):
+        if type(args[index]) is DefaultSentinel:
+          args = (*args[:index], _fresh_default(value), *args[index + 1 :])
+        continue
+      given = kwargs.get(name, _DEFAULT_MISSING)
+      if given is _DEFAULT_MISSING or type(given) is DefaultSentinel:
+        kwargs[name] = _fresh_default(value)
+    return origin(*args, **kwargs)
+
+  specialized.__name__ = f"{origin.__name__}_Spec"
+  specialized.__qualname__ = f"{origin.__qualname__}_Spec"
+  specialized.__doc__ = origin.__doc__
+  specialized.__module__ = origin.__module__
+  specialized.__signature__ = inspect.signature(origin)
+  specialized.__wrapped__ = origin
+  specialized.__nonfig_specialized__ = True
+  specialized.__nonfig_origin__ = origin
+  specialized.__nonfig_spec__ = (origin, overrides)
+  configured = _configurable_function(specialized, overrides=overrides, target=origin)
+  _mark_preset_config(configured.Config, origin, overrides)
+  return configured
+
+
+_IMMUTABLE_DEFAULT_TYPES = frozenset({
+  int,
+  float,
+  complex,
+  bool,
+  str,
+  bytes,
+  type(None),
+  range,
+})
+
+
+def _fresh_default(value: Any) -> Any:
+  """A per-call copy of a validated default, with nested Configs made."""
+  if type(value) in _IMMUTABLE_DEFAULT_TYPES:
+    return value
+  return recursive_make(copy.deepcopy(value))
+
+
+def _mark_preset_config(
+  config_cls: type[MakeableModel[Any]], origin: Any, overrides: dict[str, Any]
+) -> None:
+  config_cls.__module__ = getattr(origin, "__module__", config_cls.__module__)
+  config_cls.__nonfig_spec__ = (origin, overrides)
+  config_cls.__nonfig_reduce__ = reduce_specialized_config
+
+
+class _SpecializationRef:
+  """Pickles a specialization handle as the call that recreates it."""
+
+  __slots__ = ("origin", "overrides")
+
+  def __init__(self, origin: Any, overrides: dict[str, Any]) -> None:
+    self.origin = origin
+    self.overrides = overrides
+
+  @override
+  def __reduce__(self) -> tuple[Any, ...]:
+    return (specialize, (self.origin, self.overrides))
+
+
+def _picklable_overrides(value: Any) -> Any:
+  """Replace specialization handles inside overrides with picklable references."""
+  spec = specialization_of(value)
+  if spec is not None:
+    return _SpecializationRef(spec[0], _picklable_overrides(spec[1]))
+  if isinstance(value, dict):
+    return {
+      key: _picklable_overrides(item)
+      for key, item in cast("dict[Any, Any]", value).items()
+    }
+  if isinstance(value, list | tuple):
+    items = [_picklable_overrides(item) for item in cast("list[Any]", value)]
+    return items if isinstance(value, list) else tuple(items)
+  return value
+
+
+def reduce_specialized_config(config: MakeableModel[Any]) -> tuple[Any, ...] | None:
+  """Pickle support for Configs of specializations (None for other Configs)."""
+  spec = type(config).__dict__.get("__nonfig_spec__")
+  if spec is None:
+    return None
+  origin, overrides = spec
+  return (
+    _restore_specialized_config,
+    (origin, _picklable_overrides(overrides), config.__getstate__()),
+  )
+
+
+def _restore_specialized_config(
+  origin: Any, overrides: dict[str, Any], state: Any
+) -> MakeableModel[Any]:
+  config_cls = specialize(origin, overrides).Config
+  config = config_cls.__new__(config_cls)
+  config.__setstate__(state)
+  return config

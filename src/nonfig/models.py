@@ -11,7 +11,16 @@ from functools import partial
 import inspect
 import sys
 from types import MappingProxyType, UnionType
-from typing import TYPE_CHECKING, Any, ClassVar, cast, get_args, get_origin, override
+from typing import (
+  TYPE_CHECKING,
+  Any,
+  ClassVar,
+  SupportsIndex,
+  cast,
+  get_args,
+  get_origin,
+  override,
+)
 
 from pydantic import (
   BaseModel,
@@ -170,6 +179,9 @@ def check_target_freshness_fast(config_cls: type[Any]) -> None:
 class ConfigValidationError(Exception):
   """Validation error with readable path for config errors.
 
+  Not raised by nonfig itself: generated Configs raise
+  ``pydantic.ValidationError``. Kept for code that wraps errors explicitly.
+
   Wraps Pydantic's ValidationError and formats location tuples into
   human-readable dot-notation strings.
 
@@ -291,9 +303,27 @@ class MakeableModel[R](BaseModel):
   def __str__(self) -> str:
     return self.__repr__()
 
+  @override
+  def __reduce_ex__(self, protocol: SupportsIndex) -> str | tuple[Any, ...]:
+    # Configs of presets (``Target[{...}]``) have no importable class; their
+    # class carries a reducer that pickles them as "re-specialize, restore".
+    reducer = type(self).__dict__.get("__nonfig_reduce__")
+    if reducer is not None:
+      return cast("tuple[Any, ...]", reducer(self))
+    return super().__reduce_ex__(protocol)
+
   def _make_impl(self) -> R:
     """Override this method to implement instance creation."""
     raise NotImplementedError("Subclasses must implement _make_impl()")
+
+
+def is_leaf_metadata(item: Any) -> bool:
+  """Whether a field metadata item is the ``Leaf`` marker."""
+  return (
+    item is LeafMarker
+    or isinstance(item, LeafMarker)
+    or (isinstance(item, type) and issubclass(item, LeafMarker))
+  )
 
 
 def calculate_class_make_fields(
@@ -306,6 +336,10 @@ def calculate_class_make_fields(
   maybe_nested: set[str] = set()
   for name, field in config_cls.model_fields.items():
     if name.startswith("_"):
+      continue
+
+    # Leaf values are used as given, even if they happen to be Configs.
+    if any(is_leaf_metadata(item) for item in field.metadata):
       continue
 
     # Check if the type hint suggests it could be a Config object

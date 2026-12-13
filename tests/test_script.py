@@ -20,6 +20,18 @@ class CustomConstraint:
   pass
 
 
+class ScriptSpeed(Enum):
+  FAST = "fast"
+
+
+class OpaqueScriptValue:
+  pass
+
+
+_SCRIPT_LABELS = {"a"}
+_OPAQUE_SCRIPT_VALUE = OpaqueScriptValue()
+
+
 def _module_name(path: Path) -> str:
   return f"_nonfig_script_{path.stem}_{abs(hash(path.resolve()))}"
 
@@ -131,11 +143,67 @@ def test_script_execute_rejects_unknown_config_fields(tmp_path: Path) -> None:
   path = tmp_path / "example_script.py"
   _write_script(path)
 
-  with pytest.raises(ValueError, match="Unknown config field 'missing'"):
+  with pytest.raises(ValueError, match="Unknown config field 'static.missing'"):
     script.execute(
       script.load(path),
       config_overrides={"static": {"missing": 1}},
     )
+
+
+def test_script_required_fields_can_be_supplied_by_overrides_and_config_file(
+  tmp_path: Path,
+) -> None:
+  def main(count: int, label: str = "default") -> tuple[int, str]:
+    return count, label
+
+  spec = cast("script.ScriptSpec", script.run(main))
+  assert script.execute(spec, config_overrides={"count": 3}) == (3, "default")
+
+  config_path = tmp_path / "required.json"
+  config_path.write_text(json.dumps({"config": {"count": 5}}), encoding="utf-8")
+  assert script.execute(spec, config_path=config_path) == (5, "default")
+
+  cli_script = tmp_path / "required_cli.py"
+  cli_script.write_text(
+    """
+from nonfig import script
+
+def main(count: int, label: str = "default"):
+  return count, label
+
+script.run(main)
+""",
+    encoding="utf-8",
+  )
+  assert script_cli.main(["run", str(cli_script), "count=7"]) == (7, "default")
+
+
+def test_script_config_dump_roundtrips_enum_decimal_and_set(tmp_path: Path) -> None:
+  def main(
+    speed: ScriptSpeed = ScriptSpeed.FAST,
+    ratio: Decimal = Decimal("1.5"),
+    labels: set[str] = _SCRIPT_LABELS,
+  ) -> tuple[ScriptSpeed, Decimal, set[str]]:
+    return speed, ratio, labels
+
+  spec = cast("script.ScriptSpec", script.run(main))
+  config_path = tmp_path / "special-values.json"
+  config_path.write_text(json.dumps(script.dump_payload(spec)), encoding="utf-8")
+
+  payload = json.loads(config_path.read_text(encoding="utf-8"))
+  assert payload["config"]["labels"] == {"$nonfig": "set", "items": ["a"]}
+
+  result = script.execute(spec, config_path=config_path)
+  assert result == (ScriptSpeed.FAST, Decimal("1.5"), {"a"})
+
+
+def test_script_config_dump_reports_unsupported_value_path() -> None:
+  def main(value: OpaqueScriptValue = _OPAQUE_SCRIPT_VALUE) -> OpaqueScriptValue:
+    return value
+
+  spec = cast("script.ScriptSpec", script.run(main))
+  with pytest.raises(TypeError, match=r"config\.value"):
+    script.dump_payload(spec)
 
 
 def test_script_cli_dump(tmp_path: Path, capsys) -> None:
@@ -780,16 +848,19 @@ def test_compact_omits_cyclic_default() -> None:
 
 
 def test_exact_rejects_constraint_subclasses_and_nonfinite_tag_values() -> None:
-  from nonfig import MultipleOf
+  from annotated_types import MultipleOf as AnnotatedMultipleOf
 
   class CustomGe(AnnotatedGe):
     extra = "opaque"
 
+  nan_log_scale = object.__new__(script.LogScaleSpec)
+  object.__setattr__(nan_log_scale, "base", float("nan"))
+
   for item in (
     CustomGe(1),
     AnnotatedGe(float("nan")),
-    MultipleOf[float("inf")],
-    script.LogScale[float("nan")],
+    AnnotatedMultipleOf(float("inf")),
+    nan_log_scale,
   ):
     with pytest.raises(TypeError, match="compact=True"):
       script.search_param_payload(
@@ -971,3 +1042,74 @@ script.run(main, searchables=["model"])
   captured = capsys.readouterr().out
   data = json.loads(captured)
   assert data["search"]["model"]["encoding"] == "compact"
+
+
+_FAILING_CONSTRUCTOR_SCRIPT = """
+from dataclasses import dataclass
+
+from nonfig import Hyper, configurable, script
+
+
+@configurable
+@dataclass
+class Data:
+  path: Hyper[str] = "missing.csv"
+
+  def __post_init__(self) -> None:
+    raise OSError(f"cannot open {self.path}")
+
+
+def train(data: Data.Config) -> Data:
+  return data
+
+
+script.run(train, defaults={"data": Data.Config()})
+"""
+
+
+def test_main_reports_config_errors_without_traceback(
+  tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+  path = tmp_path / "failing_script.py"
+  path.write_text(_FAILING_CONSTRUCTOR_SCRIPT, encoding="utf-8")
+  spec = script.load(path)
+
+  with pytest.raises(SystemExit) as exit_info:
+    script.main(spec, ["data.nope=1"])
+
+  assert exit_info.value.code == 2
+  assert "Unknown config field 'data.nope'" in capsys.readouterr().err
+
+
+def test_main_propagates_errors_raised_by_configured_constructors(
+  tmp_path: Path,
+) -> None:
+  path = tmp_path / "failing_script.py"
+  path.write_text(_FAILING_CONSTRUCTOR_SCRIPT, encoding="utf-8")
+  spec = script.load(path)
+
+  # The user's constructor failing is a bug in the script, not a usage error:
+  # it must keep its type and traceback instead of becoming "exit 2".
+  with pytest.raises(OSError, match=r"cannot open other\.csv"):
+    script.main(spec, ["data.path=other.csv"])
+
+
+def test_cli_propagates_errors_raised_while_loading_the_script(tmp_path: Path) -> None:
+  path = tmp_path / "broken_script.py"
+  path.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+
+  with pytest.raises(RuntimeError, match="boom"):
+    script_cli.main(["dump", str(path)])
+
+
+def test_cli_reports_nonfig_load_errors_as_usage_errors(
+  tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+  path = tmp_path / "no_registration.py"
+  path.write_text("VALUE = 1\n", encoding="utf-8")
+
+  with pytest.raises(SystemExit) as exit_info:
+    script_cli.main(["dump", str(path)])
+
+  assert exit_info.value.code == 2
+  assert "did not call nonfig.script.run" in capsys.readouterr().err

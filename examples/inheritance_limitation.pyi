@@ -3,7 +3,7 @@
 Do not edit manually - regenerate with: nonfig-stubgen <path>
 """
 
-from typing import Self, TypedDict, override
+from typing import Any, Self, TypedDict, override
 
 from nonfig import MakeableModel as _NCMakeableModel
 
@@ -50,9 +50,9 @@ class ImplicitSubclass(Base):
     def make(self) -> ImplicitSubclass: ...
 
   extra: int
-  def __init__(self, extra: int = ...) -> None: ...
+  def __init__(self, extra: int = ..., **kwargs: Any) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...
 
 class ExplicitSubclass(Base):
   """Configuration:
@@ -102,4 +102,4 @@ class ExplicitSubclass(Base):
   extra: int
   def __init__(self, val: int = ..., extra: int = ...) -> None: ...
   @classmethod
-  def __class_getitem__(cls, overrides: OverridesDict) -> type[Self]: ...
+  def __class_getitem__(cls, overrides: Any) -> type[Self]: ...
