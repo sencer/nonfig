@@ -496,26 +496,63 @@ def _coerce_function_value(
   )
 
 
+_OPEN_ADAPTERS_ATTR = "__nonfig_open_adapters__"
+
+
 def _coerce_open_generic_config(value: MakeableModel[Any], type_ann: Any) -> Any:
   """Validate an open Config's fields using concrete generic bindings."""
+  adapters = _open_generic_adapters(type(value), type_ann)
+  updates = {
+    name: adapter.validate_python(getattr(value, name)) for name, adapter in adapters
+  }
+  return value.model_copy(update=updates)
+
+
+def _open_generic_adapters(
+  config_cls: type[MakeableModel[Any]], type_ann: Any
+) -> tuple[tuple[str, Any], ...]:
+  """Per-field validators of an open Config bound as ``type_ann``.
+
+  Building them costs ~20 microseconds per field and they depend only on the
+  class and ``type_ann``, so they are stored on the Config class (freed with
+  it, owner-checked like the generic bindings). Unhashable annotations are
+  rebuilt on each call.
+  """
+  entry = config_cls.__dict__.get(_OPEN_ADAPTERS_ATTR)
+  if entry is None or entry[0] is not config_cls:
+    entry = (config_cls, {})
+    with contextlib.suppress(AttributeError, TypeError):
+      setattr(config_cls, _OPEN_ADAPTERS_ATTR, entry)
+  cache = cast("dict[Any, tuple[tuple[str, Any], ...]]", entry[1])
+  try:
+    cached = cache.get(type_ann)
+  except TypeError:
+    return _build_open_generic_adapters(config_cls, type_ann)
+  if cached is None:
+    cached = cache[type_ann] = _build_open_generic_adapters(config_cls, type_ann)
+  return cached
+
+
+def _build_open_generic_adapters(
+  config_cls: type[MakeableModel[Any]], type_ann: Any
+) -> tuple[tuple[str, Any], ...]:
   from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 
   origin = get_origin(type_ann)
   bindings = dict(zip(_class_type_params(origin), get_args(type_ann), strict=True))
-  updates: dict[str, Any] = {}
-  for name, field in type(value).model_fields.items():
+  adapters: list[tuple[str, Any]] = []
+  for name, field in config_cls.model_fields.items():
     annotation = _substitute_typevars(field.annotation, bindings)
     if field.metadata:
       annotation = Annotated[annotation, *field.metadata]
-    current = getattr(value, name)
     try:
       adapter = TypeAdapter(annotation, config=ConfigDict(arbitrary_types_allowed=True))
     except PydanticUserError as error:
       if error.code != "type-adapter-config-unused":
         raise
       adapter = TypeAdapter(annotation)
-    updates[name] = adapter.validate_python(current)
-  return value.model_copy(update=updates)
+    adapters.append((name, adapter))
+  return tuple(adapters)
 
 
 def _get_config_class_for_type(

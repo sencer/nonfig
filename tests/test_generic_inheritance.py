@@ -711,3 +711,25 @@ def test_generic_bindings_are_freed_with_their_class() -> None:
   gc.collect()
 
   assert child() is None
+
+
+def test_open_generic_config_is_checked_against_each_binding() -> None:
+  @configurable
+  class Box[T]:
+    def __init__(self, item: T) -> None:
+      self.item = item
+
+  @configurable
+  class Holders:
+    def __init__(self, ints: Box[int], strs: Box[str]) -> None:
+      self.ints, self.strs = ints, strs
+
+  open_config = Box.Config(item="7")
+
+  # Validators are reused per binding, never across bindings.
+  for _ in range(2):
+    built = Holders.Config(ints=open_config, strs=open_config).make()
+    assert built.ints.item == 7
+    assert built.strs.item == "7"
+    with pytest.raises(ValidationError):
+      Holders.Config(ints=Box.Config(item="x"), strs=open_config)
