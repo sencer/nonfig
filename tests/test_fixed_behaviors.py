@@ -7,11 +7,12 @@ they are not accidentally removed in future refactoring.
 from __future__ import annotations
 
 import dataclasses
+from typing import Annotated
 
 from pydantic import Field
 import pytest
 
-from nonfig import Ge, Hyper, Le, configurable
+from nonfig import DEFAULT, Ge, Hyper, Le, configurable
 
 
 class TestFieldInfoPreservation:
@@ -231,32 +232,46 @@ class TestConfigurableFunctionAttributes:
     assert hasattr(no_hyper_params, "Config")
 
 
-class TestLruCacheBehavior:
-  """Test that type hint resolution is cached."""
+@configurable
+class _MetadataOpt:
+  def __init__(self, lr: Hyper[float] = 0.1) -> None:
+    self.lr = lr
 
-  def test_same_function_uses_cache(self) -> None:
-    """Calling get_type_hints_safe multiple times should use cache."""
+
+def _uses_unhashable_container_metadata(
+  x: int, y: Hyper[list[Annotated[int, {"unit": "ms"}]]] = DEFAULT
+) -> list[int]:
+  return y
+
+
+def _uses_unhashable_config_metadata(
+  x: int, o: Annotated[_MetadataOpt, {"role": "main"}] | None = None, z: Hyper[int] = 1
+) -> int:
+  return z
+
+
+class TestUncachedTypeHints:
+  """Type hint resolution is not cached: no shared results, no hashing."""
+
+  def test_each_call_returns_its_own_hints(self) -> None:
     from nonfig.extraction import get_type_hints_safe
 
     def sample_func(x: int, y: str) -> bool:
       return True
 
-    # Call twice
-    result1 = get_type_hints_safe(sample_func)
-    result2 = get_type_hints_safe(sample_func)
+    first = get_type_hints_safe(sample_func)
+    first["x"] = str
 
-    # Should return same cached result
-    assert result1 is result2
+    assert get_type_hints_safe(sample_func)["x"] is int
 
-  def test_cache_info_available(self) -> None:
-    """The cache should have cache_info available (proving it's lru_cached)."""
-    from nonfig.extraction import get_type_hints_safe
+  def test_annotations_with_unhashable_metadata_can_be_decorated(self) -> None:
+    # A dict or list in Annotated metadata made the old lru_cache raise
+    # "unhashable type" while decorating.
+    nested = configurable(_uses_unhashable_container_metadata)
+    optional = configurable(_uses_unhashable_config_metadata)
 
-    # lru_cache adds cache_info method
-    assert hasattr(get_type_hints_safe, "cache_info")
-    info = get_type_hints_safe.cache_info()
-    assert hasattr(info, "hits")
-    assert hasattr(info, "misses")
+    assert nested.Config().make()(1) == []
+    assert optional.Config(z=3).make()(1) == 3
 
 
 class TestInstanceCaching:

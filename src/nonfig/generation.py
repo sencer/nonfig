@@ -35,7 +35,6 @@ from pydantic import (
 from pydantic_core import PydanticUndefined
 
 from nonfig.extraction import (
-  _get_config_class_for_type,
   extract_class_params,
   extract_function_hyper_params,
 )
@@ -766,7 +765,6 @@ def _attach_class_config(
     config_cls.__module__ = cls.__module__
     config_cls.__qualname__ = f"{cls.__qualname__}.Config"
   cls.Config = config_cls
-  _get_config_class_for_type.cache_clear()
 
   # Presets inherit bracket support and subclass auto-configuration.
   if not overrides:
@@ -1296,7 +1294,6 @@ def _configurable_function(
     for item in configured:
       item.Config = config_cls
       item.Type = type_proxy
-    _get_config_class_for_type.cache_clear()
 
     if not overrides:
       for name, (_, field_info) in hyper_params.items():

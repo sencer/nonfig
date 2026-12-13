@@ -132,8 +132,6 @@ def test_generated_stubs_typecheck_keyword_only_parameters_and_methods(
 
 
 def test_late_decoration_invalidates_nested_config_lookup_cache() -> None:
-  _get_config_class_for_type.cache_clear()
-
   @configurable
   class CachePrimer:
     def __init__(self, child: _LateDecoratedChild = _LATE_CHILD_DEFAULT) -> None:
@@ -155,7 +153,6 @@ def test_late_decoration_invalidates_optional_function_lookup_cache() -> None:
       self.value = value
 
   optional_child = Child | None
-  _get_config_class_for_type.cache_clear()
   assert _get_config_class_for_type(optional_child) is None
 
   configurable(Child)

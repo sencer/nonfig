@@ -10,9 +10,9 @@ transforming type annotations for nested configuration support.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from contextvars import ContextVar, Token
 import dataclasses
-import functools
 import inspect
 import sys
 from types import UnionType
@@ -518,7 +518,6 @@ def _coerce_open_generic_config(value: MakeableModel[Any], type_ann: Any) -> Any
   return value.model_copy(update=updates)
 
 
-@functools.lru_cache(maxsize=128)
 def _get_config_class_for_type(
   cls: Any,
 ) -> (
@@ -938,11 +937,11 @@ def _resolve_annotation(
     return annotation
 
 
-@functools.lru_cache(maxsize=256)
 def get_type_hints_safe(obj: Any) -> dict[str, Any]:
   """Get type hints with fallback for forward references.
 
-  Note: Cached for performance. The obj must be hashable (functions/classes are).
+  Not cached: it runs only while decorating, where a cache measured no gain
+  but kept recent classes alive and rejected unhashable objects.
   """
   ns: dict[str, Any] = {}
   base_obj = obj
@@ -1068,9 +1067,30 @@ def _unresolved_typevars(annotation: Any) -> tuple[Any, ...]:
   return tuple(found)
 
 
-@functools.lru_cache(maxsize=256)
+_BINDINGS_ATTR = "__nonfig_generic_bindings__"
+
+
 def _resolve_generic_bindings(cls: type[Any]) -> dict[Any, Any]:
-  """Resolve TypeVars along every actual inheritance edge."""
+  """Resolve TypeVars along every actual inheritance edge (read-only result).
+
+  Validation calls this for every nested generic Config and resolving costs
+  about 20 microseconds, so the result is stored on ``cls`` itself: it is freed with
+  the class and never evicted. The entry records its owner, because a
+  subclass sees its base's entry and a class rebuilt from another class's
+  namespace copies it. Like any cache, it assumes ``__bases__`` is not
+  reassigned after the class is defined.
+  """
+  entry = cls.__dict__.get(_BINDINGS_ATTR)
+  if entry is not None and entry[0] is cls:
+    return cast("dict[Any, Any]", entry[1])
+  bindings = _compute_generic_bindings(cls)
+  # A builtin or a metaclass may refuse the attribute: then recompute later.
+  with contextlib.suppress(AttributeError, TypeError):
+    setattr(cls, _BINDINGS_ATTR, (cls, bindings))
+  return bindings
+
+
+def _compute_generic_bindings(cls: type[Any]) -> dict[Any, Any]:
   bindings: dict[Any, Any] = {}
 
   def bind(param: Any, value: Any, origin: type[Any]) -> None:

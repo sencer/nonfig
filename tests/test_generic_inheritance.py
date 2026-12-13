@@ -605,3 +605,109 @@ class Extended(Middle):
   assert content.count("class Config(") == 2
   assert "def make(self) -> Extended: ..." in content
   assert "def __init__(self, *, value: int = ..., extra: bool = ...)" in content
+
+
+def test_generic_bindings_stay_cached_for_any_number_of_classes() -> None:
+  import types
+
+  from nonfig.extraction import (
+    _resolve_generic_bindings,  # pyright: ignore[reportPrivateUsage]
+  )
+
+  @configurable
+  class Box[T]:
+    def __init__(self, item: T) -> None:
+      self.item = item
+
+  # More classes than the old 256-entry LRU held: none may be evicted.
+  children = [types.new_class(f"IntBox{i}", (Box[int],)) for i in range(300)]
+  first = [_resolve_generic_bindings(child) for child in children]
+
+  assert all(
+    _resolve_generic_bindings(child) is bindings
+    for child, bindings in zip(children, first, strict=True)
+  )
+  assert all(bindings[Box.__type_params__[0]] is int for bindings in first)
+
+
+def test_generic_bindings_are_not_shared_with_subclasses() -> None:
+  from nonfig.extraction import (
+    _resolve_generic_bindings,  # pyright: ignore[reportPrivateUsage]
+  )
+
+  @configurable
+  class Pair[A, B]:
+    def __init__(self, a: A, b: B) -> None:
+      self.a, self.b = a, b
+
+  class IntFirst[B](Pair[int, B]):
+    pass
+
+  class IntStr(IntFirst[str]):
+    pass
+
+  a, b = Pair.__type_params__
+  # IntFirst leaves B open (bound to its own parameter); IntStr closes it.
+  first = _resolve_generic_bindings(IntFirst)
+  assert first[a] is int
+  assert first[b] is IntFirst.__type_params__[0]
+  assert _resolve_generic_bindings(IntStr)[b] is str
+  assert _resolve_generic_bindings(IntFirst) is first
+  assert IntStr.Config(a=1, b="x").make().b == "x"
+  with pytest.raises(ValidationError):
+    IntStr.Config(a=1, b=[1])
+
+
+def test_generic_bindings_of_a_copied_namespace_are_recomputed() -> None:
+  import types
+
+  from nonfig.extraction import (
+    _resolve_generic_bindings,  # pyright: ignore[reportPrivateUsage]
+  )
+
+  class Base[T]:
+    pass
+
+  class IntBase(Base[int]):
+    pass
+
+  (t,) = Base.__type_params__
+  assert _resolve_generic_bindings(IntBase)[t] is int
+
+  # The copy carries IntBase's cached entry, but its own base binds str.
+  copied = dict(vars(IntBase))
+  clone = types.new_class(
+    "StrBase",
+    (Base[str],),
+    exec_body=lambda ns: ns.update({
+      key: value
+      for key, value in copied.items()
+      if key not in {"__dict__", "__weakref__", "__orig_bases__"}
+    }),
+  )
+
+  assert _resolve_generic_bindings(clone)[t] is str
+
+
+def test_generic_bindings_are_freed_with_their_class() -> None:
+  import gc
+  import weakref
+
+  from nonfig.extraction import (
+    _resolve_generic_bindings,  # pyright: ignore[reportPrivateUsage]
+  )
+
+  class Base[T]:
+    pass
+
+  def make_child() -> weakref.ref[type]:
+    class Child(Base[int]):
+      pass
+
+    _resolve_generic_bindings(Child)
+    return weakref.ref(Child)
+
+  child = make_child()
+  gc.collect()
+
+  assert child() is None

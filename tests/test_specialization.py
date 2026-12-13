@@ -314,15 +314,10 @@ def test_identical_presets_are_one_object_regardless_of_key_order() -> None:
   assert Pair["a":1, "b":2].Config() == Pair["b":2, "a":1].Config()
 
 
-def _collect_without_bounded_caches() -> None:
-  """Clear nonfig's size-limited caches (they hold recent classes) and collect."""
+def _collect() -> None:
+  """Collect twice: presets and their origins form reference cycles."""
   import gc
 
-  from nonfig import extraction
-
-  extraction._get_config_class_for_type.cache_clear()  # pyright: ignore[reportPrivateUsage]
-  extraction.get_type_hints_safe.cache_clear()
-  extraction._resolve_generic_bindings.cache_clear()  # pyright: ignore[reportPrivateUsage]
   gc.collect()
   gc.collect()
 
@@ -341,7 +336,7 @@ def test_presets_are_freed_with_their_class() -> None:
     return weakref.ref(Local), weakref.ref(preset)
 
   origin_ref, preset_ref = make_local()
-  _collect_without_bounded_caches()
+  _collect()
 
   assert origin_ref() is None
   assert preset_ref() is None
@@ -360,7 +355,7 @@ def test_function_presets_are_freed_with_their_function() -> None:
     return weakref.ref(local), weakref.ref(preset)
 
   origin_ref, preset_ref = make_local()
-  _collect_without_bounded_caches()
+  _collect()
 
   assert origin_ref() is None
   assert preset_ref() is None
@@ -373,7 +368,7 @@ def test_preset_config_keeps_its_preset_identity_alive() -> None:
       self.a = a
 
   config = Kept["a":3].Config()
-  _collect_without_bounded_caches()
+  _collect()
 
   # Nothing holds the preset handle itself, yet asking again finds the same one.
   assert isinstance(config, Kept["a":3].Config)
