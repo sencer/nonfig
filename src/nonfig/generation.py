@@ -1456,9 +1456,38 @@ def _create_type_proxy(
 # accepted wherever the original is, and presets compose:
 # ``Target[a][b] == Target[{**a, **b}]``. Identical presets are cached so that
 # they compare, hash and pickle consistently.
+#
+# Each origin keeps its own presets (``__nonfig_presets__``), so they live
+# exactly as long as the origin: a dropped local class is freed with its
+# presets. Weak or size-limited global caches cannot do this without breaking
+# identity, since a live preset Config must keep meeting the same preset.
 # ---------------------------------------------------------------------------
 
-_SPEC_CACHE: dict[tuple[Any, Any], Any] = {}
+_PRESETS_ATTR = "__nonfig_presets__"
+
+# Only for origins that refuse new attributes: entries here live forever.
+_FALLBACK_PRESETS: dict[tuple[Any, Any], Any] = {}
+
+
+def _origin_presets(origin: Any, *, create: bool) -> dict[Any, Any] | None:
+  """The preset cache owned by ``origin`` (None if absent and not created).
+
+  Read from ``origin.__dict__`` with its owner checked: a subclass sees its
+  base's entry through ``getattr``, and a class rebuilt from another class's
+  namespace copies the entry, but neither may share that cache.
+  """
+  namespace: Mapping[str, Any] = getattr(origin, "__dict__", {})
+  entry = namespace.get(_PRESETS_ATTR)
+  if entry is not None and entry[0] is origin:
+    return cast("dict[Any, Any]", entry[1])
+  if not create:
+    return None
+  presets: dict[Any, Any] = {}
+  try:
+    setattr(origin, _PRESETS_ATTR, (origin, presets))
+  except (AttributeError, TypeError):
+    return None
+  return presets
 
 
 def _normalize_overrides(arg: Any) -> dict[str, Any] | None:
@@ -1527,19 +1556,35 @@ def specialize(handle: Any, overrides: dict[str, Any]) -> Any:
     (base[0], _merge_overrides(base[1], overrides)) if base else (handle, overrides)
   )
   try:
-    key: tuple[Any, Any] | None = (origin, _freeze(merged))
+    frozen: Any = _freeze(merged)
   except TypeError:
-    key = None
+    frozen = None  # Unhashable overrides: build an uncached preset.
+
+  if frozen is not None:
+    presets = _origin_presets(origin, create=False)
+    hit = None if presets is None else presets.get(frozen)
+    if hit is not None:
+      return hit
 
   with _decoration_lock:
-    if key is not None and key in _SPEC_CACHE:
-      return _SPEC_CACHE[key]
+    store: dict[Any, Any] | None = None
+    key: Any = None
+    if frozen is not None:
+      presets = _origin_presets(origin, create=True)
+      store, key = (
+        (presets, frozen)
+        if presets is not None
+        else (_FALLBACK_PRESETS, (origin, frozen))
+      )
+      hit = store.get(key)
+      if hit is not None:
+        return hit
     if isinstance(origin, type):
       result = _build_class_specialization(origin, merged)
     else:
       result = _build_function_specialization(origin, merged)
-    if key is not None:
-      _SPEC_CACHE[key] = result
+    if store is not None:
+      store[key] = result
     return result
 
 

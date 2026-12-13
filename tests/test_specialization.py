@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -311,3 +312,109 @@ def test_identical_presets_are_one_object_regardless_of_key_order() -> None:
   assert Pair["a":1, "b":2] is Pair["b":2, "a":1]
   assert Pair["b":2]["a":1] is Pair["a":1, "b":2]
   assert Pair["a":1, "b":2].Config() == Pair["b":2, "a":1].Config()
+
+
+def _collect_without_bounded_caches() -> None:
+  """Clear nonfig's size-limited caches (they hold recent classes) and collect."""
+  import gc
+
+  from nonfig import extraction
+
+  extraction._get_config_class_for_type.cache_clear()  # pyright: ignore[reportPrivateUsage]
+  extraction.get_type_hints_safe.cache_clear()
+  extraction._resolve_generic_bindings.cache_clear()  # pyright: ignore[reportPrivateUsage]
+  gc.collect()
+  gc.collect()
+
+
+def test_presets_are_freed_with_their_class() -> None:
+  import weakref
+
+  def make_local() -> tuple[weakref.ref[Any], weakref.ref[Any]]:
+    @configurable
+    class Local:
+      def __init__(self, a: Hyper[int] = 0) -> None:
+        self.a = a
+
+    preset = Local["a":1]
+    assert preset is Local["a":1]
+    return weakref.ref(Local), weakref.ref(preset)
+
+  origin_ref, preset_ref = make_local()
+  _collect_without_bounded_caches()
+
+  assert origin_ref() is None
+  assert preset_ref() is None
+
+
+def test_function_presets_are_freed_with_their_function() -> None:
+  import weakref
+
+  def make_local() -> tuple[weakref.ref[Any], weakref.ref[Any]]:
+    @configurable
+    def local(x: int, k: Hyper[int] = 1) -> int:
+      return x * k
+
+    preset = local.Type["k":2]
+    assert preset(3) == 6
+    return weakref.ref(local), weakref.ref(preset)
+
+  origin_ref, preset_ref = make_local()
+  _collect_without_bounded_caches()
+
+  assert origin_ref() is None
+  assert preset_ref() is None
+
+
+def test_preset_config_keeps_its_preset_identity_alive() -> None:
+  @configurable
+  class Kept:
+    def __init__(self, a: Hyper[int] = 0) -> None:
+      self.a = a
+
+  config = Kept["a":3].Config()
+  _collect_without_bounded_caches()
+
+  # Nothing holds the preset handle itself, yet asking again finds the same one.
+  assert isinstance(config, Kept["a":3].Config)
+  assert config == Kept["a":3].Config()
+
+
+def test_subclass_presets_do_not_share_the_base_cache() -> None:
+  @configurable
+  class Parent:
+    def __init__(self, a: Hyper[int] = 0) -> None:
+      self.a = a
+
+  class Child(Parent):
+    pass
+
+  parent_preset = Parent["a":1]
+  child_preset = Child["a":1]
+
+  assert child_preset is not parent_preset
+  assert type(child_preset.Config().make()) is Child
+  assert Child["a":1] is child_preset
+
+
+def test_copied_function_namespace_does_not_share_presets() -> None:
+  import functools
+
+  from nonfig.generation import specialize
+
+  @configurable
+  def base(x: int, k: Hyper[int] = 1) -> int:
+    return x * k
+
+  base_preset = base.Type["k":2]
+
+  # functools.wraps copies __dict__, including base's preset cache entry.
+  @functools.wraps(base)
+  def wrapped(x: int, k: int = 1) -> int:
+    return base(x, k=k)
+
+  wrapped_preset = specialize(wrapped, {"k": 2})
+
+  assert wrapped_preset is not base_preset
+  assert specialize(wrapped, {"k": 2}) is wrapped_preset
+  assert base.Type["k":2] is base_preset
