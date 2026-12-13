@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextvars import ContextVar, Token
 import dataclasses
+import functools
 import inspect
 import sys
 from types import UnionType
@@ -974,6 +975,34 @@ def _resolve_annotation(
     return annotation
 
 
+def callable_description(obj: Any) -> Any:
+  """The function or class whose name, module and docs describe ``obj``.
+
+  A ``functools.partial`` is described by its function and a callable
+  instance by its class; functions and classes describe themselves.
+  """
+  while isinstance(obj, functools.partial):
+    obj = cast("functools.partial[Any]", obj).func
+  if inspect.isroutine(obj) or isinstance(obj, type):
+    return obj
+  return type(obj)
+
+
+def annotation_source(obj: Any) -> Any:
+  """The function or class holding the annotations (and globals) of ``obj``.
+
+  Looks through decorators (``__wrapped__``) and partials; for a callable
+  instance it is its class's ``__call__``.
+  """
+  obj = inspect.unwrap(obj)
+  while isinstance(obj, functools.partial):
+    obj = inspect.unwrap(cast("functools.partial[Any]", obj).func)
+  if inspect.isroutine(obj) or isinstance(obj, type):
+    return obj
+  call = getattr(type(obj), "__call__", None)  # noqa: B004 - the method itself
+  return call if inspect.isfunction(call) else obj
+
+
 def get_type_hints_safe(obj: Any) -> dict[str, Any]:
   """Get type hints with fallback for forward references.
 
@@ -983,9 +1012,9 @@ def get_type_hints_safe(obj: Any) -> dict[str, Any]:
   ns: dict[str, Any] = {}
   base_obj = obj
   try:
-    # Unwrap decorators (like jaxtyping, beartype) to get the original function
-    # This ensures we get the correct __globals__ for resolving types
-    base_obj = inspect.unwrap(obj)
+    # Unwrap decorators (like jaxtyping, beartype), partials and callable
+    # instances to the function holding the annotations and their __globals__
+    base_obj = annotation_source(obj)
 
     # Use base_obj's __globals__ if available
     globalns: dict[str, Any] | None = None

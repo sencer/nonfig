@@ -386,6 +386,41 @@ pipeline = Pipeline.Config(transform={"scale": 2.0}).make()
 assert pipeline.transform(3.0) == 6.0
 ```
 
+`configurable` also accepts a `functools.partial` or an object with `__call__`.
+Arguments a partial already supplies leave the Config, and keyword arguments it
+supplies become defaults. A callable object is returned as is, so its attributes
+stay available:
+
+```python
+from functools import partial
+
+
+def score(samples: list[float], *, threshold: Hyper[float] = 0.5) -> float:
+  return sum(sample >= threshold for sample in samples) / len(samples)
+
+
+strict_score = configurable(partial(score, threshold=0.8))
+assert strict_score.Config().threshold == 0.8
+
+
+class Cutoff:
+  def __init__(self, label: str) -> None:
+    self.label = label
+
+  def __call__(self, value: float, *, cutoff: Hyper[float] = 0.5) -> bool:
+    return value >= cutoff
+
+
+high = configurable(Cutoff("high"))
+assert high.label == "high"
+assert high.Config(cutoff=0.9).make()(0.95)
+```
+
+Two limits apply. Their Configs cannot be pickled, since pickle cannot import a
+partial or an instance by name. A callable object resolves `DEFAULT` in
+`Config.make()` but not when called directly, because wrapping it would hide its
+attributes.
+
 ## Reusable specialization: types versus topology
 
 There are two complementary ways to build reusable configurations. The rule is

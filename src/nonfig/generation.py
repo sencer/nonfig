@@ -35,6 +35,8 @@ from pydantic import (
 from pydantic_core import PydanticUndefined
 
 from nonfig.extraction import (
+  annotation_source,
+  callable_description,
   extract_class_params,
   extract_function_hyper_params,
 )
@@ -103,7 +105,7 @@ def _reject_configured_positional_only(
   ]
   if positional_only:
     names = ", ".join(positional_only)
-    target_name = getattr(target, "__name__", type(target).__name__)
+    target_name = _callable_name(target)
     raise ValueError(
       f"Cannot configure '{target_name}' because positional-only parameters "
       + f"cannot be Config fields: {names}. Use a wrapper that accepts them by keyword."
@@ -339,7 +341,7 @@ def wrap_external(
     experiment = config.make()
     ```
   """
-  target_name = getattr(target, "__name__", type(target).__name__)
+  target_name = _callable_name(target)
   runtime_arg_names = _normalize_runtime_args(runtime_args, target_name)
   if isinstance(target, type):
     if runtime_arg_names:
@@ -691,7 +693,7 @@ def _apply_wrap_overrides(
   overrides: dict[str, Any],
 ) -> None:
   """Apply parameter overrides to extracted parameters."""
-  target_name = getattr(target, "__name__", type(target).__name__)
+  target_name = _callable_name(target)
   sig = inspect.signature(target)
   has_kwargs = any(
     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
@@ -922,11 +924,16 @@ def _default_resolving_wrapper(
     *body,
     f"  return {prefix}func({', '.join(call)})",
   ])
-  qualname = getattr(func, "__qualname__", "function")
+  qualname = _callable_qualname(func)
   # The source is built only from parameter names, which are identifiers.
   exec(compile(source, f"<nonfig DEFAULT wrapper of {qualname}>", "exec"), namespace)  # noqa: S102
   wrapper = namespace[f"{prefix}wrapper"]
   functools.update_wrapper(wrapper, func)
+  # A partial has none of these, which update_wrapper then skips.
+  wrapper.__name__ = _callable_name(func)
+  wrapper.__qualname__ = _callable_qualname(func)
+  wrapper.__module__ = _callable_module(func) or wrapper.__module__
+  wrapper.__doc__ = _callable_doc(func)
   wrapper.__nonfig_resolves_defaults__ = True
   return wrapper
 
@@ -960,14 +967,21 @@ def _install_default_resolution(cls: type[Any]) -> Callable[..., Any] | None:
 
 
 def _wrap_default_resolution_function(func: Callable[..., Any]) -> Callable[..., Any]:
-  """Return a wrapper of ``func`` that resolves DEFAULT arguments, if needed."""
-  if not inspect.isfunction(func):
+  """Return a wrapper of ``func`` that resolves DEFAULT arguments, if needed.
+
+  Functions and partials are wrapped. A callable instance is kept as is so
+  that its attributes and methods stay reachable: its ``Config.make()``
+  still resolves DEFAULT, a direct call does not.
+  """
+  if not (inspect.isfunction(func) or isinstance(func, functools.partial)):
     return func
 
   def config_for(_: Any) -> type[MakeableModel[Any]] | None:
     return getattr(wrapper, "Config", None)
 
-  wrapper = _default_resolving_wrapper(func, config_for, pass_first=False)
+  wrapper = _default_resolving_wrapper(
+    cast("Callable[..., Any]", func), config_for, pass_first=False
+  )
   return func if wrapper is None else wrapper
 
 
@@ -1033,10 +1047,11 @@ def _rebuild_model_namespace(config_cls: type[Any], target: Any) -> None:
     for name in dir(nc_search):
       if not name.startswith("_"):
         ns[name] = getattr(nc_search, name)
-    target_mod = getattr(target, "__module__", None)
+    target_mod = _callable_module(target)
     if target_mod and target_mod in sys.modules:
       ns.update(vars(sys.modules[target_mod]))
-    target_globals = getattr(target, "__globals__", None)
+    # Not target.__globals__: generated wrappers have their own namespace.
+    target_globals = getattr(annotation_source(target), "__globals__", None)
     if isinstance(target_globals, dict):
       ns.update(cast("dict[str, Any]", target_globals))
 
@@ -1282,10 +1297,12 @@ def _configurable_function(
     config_cls = _create_function_config(func, hyper_params, target=target)
     if not overrides:
       # Make the Config importable as ``module.func.Config`` so it pickles.
-      config_cls.__module__ = getattr(func, "__module__", config_cls.__module__)
-      config_cls.__qualname__ = (
-        f"{getattr(func, '__qualname__', _callable_name(func))}.Config"
-      )
+      config_cls.__module__ = _callable_module(func) or config_cls.__module__
+      config_cls.__qualname__ = f"{_callable_qualname(func)}.Config"
+      if not _importable_by_name(func):
+        # The Config of a partial or callable instance cannot be pickled by
+        # reference: say so instead of failing inside pickle.
+        config_cls.__nonfig_reduce__ = _refuse_pickling_callable_config
     type_proxy = _create_type_proxy(func, config_cls)
 
     # ``configurable(f)`` without reassignment keeps working: the original
@@ -1309,8 +1326,27 @@ def _configurable_function(
 
 
 def _callable_name(func: Any) -> str:
-  """Return a readable name for a function or callable object."""
-  return getattr(func, "__name__", type(func).__name__)
+  """The name of a function, class, partial (its function's) or callable
+  instance (its class's)."""
+  own = getattr(func, "__name__", None)
+  return own if isinstance(own, str) else callable_description(func).__name__
+
+
+def _callable_qualname(func: Any) -> str:
+  own = getattr(func, "__qualname__", None)
+  return own if isinstance(own, str) else callable_description(func).__qualname__
+
+
+def _callable_module(func: Any) -> str | None:
+  # A partial reports "functools"; its function knows where it was defined.
+  return getattr(callable_description(func), "__module__", None)
+
+
+def _callable_doc(func: Any) -> str | None:
+  # A partial's __doc__ documents functools.partial itself.
+  if isinstance(func, functools.partial):
+    return callable_description(func).__doc__
+  return func.__doc__
 
 
 def _create_function_config(
@@ -1321,7 +1357,7 @@ def _create_function_config(
 ) -> type[MakeableModel[Callable[..., Any]]]:
   """Create a Config class for ``func`` whose ``make()`` binds ``target``."""
   target = func if target is None else target
-  func_name = getattr(func, "__name__", type(func).__name__)
+  func_name = _callable_name(func)
 
   _reject_reserved_names(params, f"function '{func_name}'")
   _validate_static_defaults(params, func_name)
@@ -1341,8 +1377,9 @@ def _create_function_config(
   config_cls.__nonfig_target_init__ = getattr(target, "__init__", None)
   _rebuild_model_namespace(config_cls, target)
 
-  if func.__doc__:
-    config_cls.__doc__ = f"Configuration for {func.__name__}.\n\n{func.__doc__}"
+  doc = _callable_doc(func)
+  if doc:
+    config_cls.__doc__ = f"Configuration for {func_name}.\n\n{doc}"
 
   maybe_nested = calculate_class_make_fields(config_cls)
   is_leaf = not maybe_nested
@@ -1439,8 +1476,8 @@ def _create_type_proxy(
         )
       return specialize(func, overrides)
 
-  _TypeProxy.__name__ = f"{func.__name__}Type"
-  _TypeProxy.__qualname__ = f"{func.__qualname__}.Type"
+  _TypeProxy.__name__ = f"{_callable_name(func)}Type"
+  _TypeProxy.__qualname__ = f"{_callable_qualname(func)}.Type"
   return _TypeProxy
 
 
@@ -1635,10 +1672,10 @@ def _build_function_specialization(
         kwargs[name] = _fresh_default(value)
     return origin(*args, **kwargs)
 
-  specialized.__name__ = f"{origin.__name__}_Spec"
-  specialized.__qualname__ = f"{origin.__qualname__}_Spec"
-  specialized.__doc__ = origin.__doc__
-  specialized.__module__ = origin.__module__
+  specialized.__name__ = f"{_callable_name(origin)}_Spec"
+  specialized.__qualname__ = f"{_callable_qualname(origin)}_Spec"
+  specialized.__doc__ = _callable_doc(origin)
+  specialized.__module__ = _callable_module(origin) or specialized.__module__
   specialized.__signature__ = inspect.signature(origin)
   specialized.__wrapped__ = origin
   specialized.__nonfig_specialized__ = True
@@ -1706,12 +1743,41 @@ def _picklable_overrides(value: Any) -> Any:
   return value
 
 
+def _importable_by_name(target: Any) -> bool:
+  """Whether pickle can find ``target`` by module and qualified name.
+
+  Classes and functions can (when defined at module level); partials and
+  callable instances cannot, even behind nonfig's DEFAULT wrapper.
+  """
+  return isinstance(target, type) or inspect.isfunction(inspect.unwrap(target))
+
+
+def _refuse_pickling_callable_config(config: MakeableModel[Any]) -> tuple[Any, ...]:
+  target: Any = getattr(type(config), "__nonfig_target__", None)
+  spec = type(config).__dict__.get("__nonfig_spec__")
+  if spec is not None:
+    target = spec[0]
+  inner = inspect.unwrap(target)
+  described = (
+    f"a functools.partial of {_callable_qualname(inner)!r}"
+    if isinstance(inner, functools.partial)
+    else f"a {type(inner).__qualname__} instance"
+  )
+  raise TypeError(
+    f"Cannot pickle {type(config).__name__}: it configures {described}, which "
+    + "pickle cannot import by name. Configure a module-level function or "
+    + "class instead, e.g. a def that calls it."
+  )
+
+
 def reduce_specialized_config(config: MakeableModel[Any]) -> tuple[Any, ...] | None:
   """Pickle support for Configs of specializations (None for other Configs)."""
   spec = type(config).__dict__.get("__nonfig_spec__")
   if spec is None:
     return None
   origin, overrides = spec
+  if not _importable_by_name(origin):
+    _refuse_pickling_callable_config(config)
   return (
     _restore_specialized_config,
     (origin, _picklable_overrides(overrides), config.__getstate__()),

@@ -152,6 +152,11 @@ trainer = train.Config(epochs=50, lr=0.01).make()
 result = trainer(data=[1.0, 2.0, 3.0])
 ```
 
+`configurable` also accepts a `functools.partial` (arguments it supplies leave
+the Config; keyword arguments become defaults) and a callable object, which is
+returned as is. Their Configs cannot be pickled, and a callable object resolves
+`DEFAULT` only through `Config.make()`, not when called directly.
+
 ### Constraints & Validation
 
 The `Hyper[T]` annotation attaches validation constraints:
