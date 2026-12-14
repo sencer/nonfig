@@ -543,7 +543,7 @@ def _build_open_generic_adapters(
   bindings = dict(zip(_class_type_params(origin), get_args(type_ann), strict=True))
   adapters: list[tuple[str, Any]] = []
   for name, field in config_cls.model_fields.items():
-    annotation = _substitute_typevars(field.annotation, bindings)
+    annotation: Any = _substitute_typevars(field.annotation, bindings)
     if field.metadata:
       annotation = Annotated[annotation, *field.metadata]
     try:
