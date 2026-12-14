@@ -18,6 +18,10 @@ import pytest
 from nonfig import DEFAULT, Ge, Hyper, Suggested, configurable, default_search_space
 from nonfig.stubs import generate_stub_for_file
 
+# Under GitHub Actions basedpyright also prints a `::error::` annotation per
+# diagnostic, which doubles the rule-name counts asserted below.
+_PYRIGHT_ENV = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+
 
 def test_pep695_concrete_subclass_gets_concrete_config() -> None:
   @configurable
@@ -496,6 +500,7 @@ Deeper.Config(value='wrong')
     capture_output=True,
     text=True,
     cwd=tmp_path,
+    env=_PYRIGHT_ENV,
   )
   assert good_result.returncode == 0, good_result.stdout + good_result.stderr
   bad_result = subprocess.run(
@@ -504,6 +509,7 @@ Deeper.Config(value='wrong')
     capture_output=True,
     text=True,
     cwd=tmp_path,
+    env=_PYRIGHT_ENV,
   )
   assert bad_result.returncode != 0
   assert bad_result.stdout.count("reportArgumentType") == 6
@@ -573,6 +579,7 @@ LegacyHolder[int]
     check=False,
     capture_output=True,
     text=True,
+    env=_PYRIGHT_ENV,
   )
   assert result.returncode != 0
   assert result.stdout.count("reportInvalidTypeArguments") == 2
